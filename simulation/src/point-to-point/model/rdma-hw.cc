@@ -591,8 +591,8 @@ RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader& ch)
     rxQp->m_milestone_rx = m_ack_interval;
 
     const int x = ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size, false);
-    if (x == 1 || x == 2)
-    { // generate ACK or NACK
+    if (x == 1 || x == 2 || x == 6)
+    { // generate ACK or NACK (6: re-ACK a duplicate)
         qbbHeader seqh;
         seqh.SetSeq(rxQp->ReceiverNextExpectedSeq);
         seqh.SetPG(ch.udp.pg);
@@ -633,7 +633,7 @@ RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader& ch)
             Create<Packet>(std::max(60 - 14 - 20 - (int)seqh.GetSerializedSize(), 0));
         newp->AddHeader(seqh);
 
-        uint8_t l4Proto = (x == 1 ? 0xFC : 0xFD); // ack=0xFC nack=0xFD
+        uint8_t l4Proto = (x == 2 ? 0xFD : 0xFC); // nack=0xFD, ack=0xFC (also the re-ACK of a duplicate)
         if (m_sourceRouting && !m_sourceRouteCb.IsNull())
         {
             // Reverse direction: this node (ch.dip) -> original sender (ch.sip).
@@ -938,9 +938,11 @@ RdmaHw::ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bo
     }
     else if (seq > expected)
     {
-        // Store out-of-sequence packets up to a certain bound
+        // Store out-of-sequence packets up to a certain bound: the sender's
+        // window (one BDP with HAS_WIN 1), unbounded when the QP has no window
+        // (HAS_WIN 0), like the sender.
         // FIXME m_win might be variable, find a better way to cap m_outOfSeqPackets
-        if (q->m_ooo && q->m_outOfSeqPackets.size() < q->m_win / m_mtu + 2)
+        if (q->m_ooo && (q->m_win == 0 || q->m_outOfSeqPackets.size() < q->m_win / m_mtu + 2))
         {
             if (q->m_outOfSeqPackets.find(seq) == q->m_outOfSeqPackets.end())
             {
@@ -973,8 +975,11 @@ RdmaHw::ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bo
     }
     else
     {
-        // Duplicate.
-        return 3;
+        // Duplicate of data already delivered (seq < expected). As an RC
+        // responder must, answer it with an ACK of the current expected PSN:
+        // otherwise a lost final ACK leaves the sender retransmitting the same
+        // window forever after each timeout (go-back-N).
+        return 6;
     }
 }
 
