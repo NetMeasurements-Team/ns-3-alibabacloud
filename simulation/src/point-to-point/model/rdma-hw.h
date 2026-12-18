@@ -7,6 +7,7 @@
 
 #include <ns3/custom-header.h>
 #include <ns3/node.h>
+#include <ns3/tag.h>
 #include <ns3/rdma-queue-pair.h>
 #include <ns3/rdma.h>
 #include <ns3/telemetry-header.h>
@@ -20,6 +21,24 @@
 
 namespace ns3
 {
+
+// Selective Repeat: PSN an ACK reports as received out of order (its 4 B are in the ACK size).
+class RdmaSackTag : public Tag
+{
+  public:
+    static TypeId GetTypeId(void)
+    {
+        static TypeId tid = TypeId("ns3::RdmaSackTag").SetParent<Tag>().AddConstructor<RdmaSackTag>();
+        return tid;
+    }
+    TypeId GetInstanceTypeId(void) const override { return GetTypeId(); }
+    uint32_t GetSerializedSize(void) const override { return 8; }
+    void Serialize(TagBuffer i) const override { i.WriteU64(psn); }
+    void Deserialize(TagBuffer i) override { psn = i.ReadU64(); }
+    void Print(std::ostream& os) const override { os << "SACK " << psn; }
+    uint64_t psn = 0;
+};
+
 class RdmaQueuePair;
 class RdmaQueuePairGroup;
 class RdmaRxQueuePair;
@@ -72,7 +91,6 @@ class RdmaHw : public Object
     uint32_t m_chunk;
     uint32_t m_ack_interval;
     size_t m_max_out_of_seq;
-    bool m_backto0;
     bool m_var_win;
     bool m_rateBound;
     bool m_sourceRouting;
@@ -320,9 +338,28 @@ class RdmaHw : public Object
     void EnablePause();
     bool enable_pcie_pause;
     bool m_enable_rto;
+    enum RetransmissionMode
+    {
+        GO_BACK_N,        // resend from the first unacknowledged packet
+        GO_BACK_ZERO,     // resend from the start of its chunk (L2_CHUNK_SIZE)
+        SELECTIVE_REPEAT, // resend only packets not ACKed or SACKed
+    };
+    RetransmissionMode m_retxMode;
 
     void CheckandSendQCN(Ptr<RdmaRxQueuePair> q);
-    int ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bool ooo_recursion);
+    // what the receiver does with an arriving data packet
+    enum RxAction
+    {
+        RX_OOO_STORED,    // ahead of a gap, kept: no reply
+        RX_ACK,           // in order: ACK
+        RX_NACK,          // ahead of a gap, not kept: NACK the expected PSN
+        RX_OOO_DUPLICATE, // ahead of a gap, already kept: no reply
+        RX_NO_REPLY,      // NACK suppressed (NACK_GEN_INTERVAL)
+        RX_IN_ORDER,      // in order, ACK later (L2_ACK_INTERVAL)
+        RX_DUPLICATE,     // already delivered: re-ACK the expected PSN
+        RX_SACK,          // ahead of a gap, kept (SELECTIVE_REPEAT): ACK + SACK
+    };
+    RxAction ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bool ooo_recursion);
     void AddHeader(Ptr<Packet> p, uint16_t protocolNumber);
     static uint16_t EtherToPpp(uint16_t protocol);
 
@@ -347,7 +384,10 @@ class RdmaHw : public Object
      * Get the next packet to send, inc snd_nxt
      */
     Ptr<Packet> GetNxtPacket(Ptr<RdmaQueuePair> qp);
-    Ptr<Packet> GenDataPacket(Ptr<RdmaQueuePair> qp, uint32_t pkt_size, bool recordExpectedHits = true);
+    Ptr<Packet> GenDataPacket(Ptr<RdmaQueuePair> qp,
+                              uint32_t pkt_size,
+                              bool recordExpectedHits = true,
+                              int64_t seq = -1);
     void PktSent(Ptr<RdmaQueuePair> qp, Ptr<Packet> pkt, Time interframeGap);
     void UpdateNextAvail(Ptr<RdmaQueuePair> qp, Time interframeGap, uint32_t pkt_size);
     void ChangeRate(Ptr<RdmaQueuePair> qp, DataRate new_rate);

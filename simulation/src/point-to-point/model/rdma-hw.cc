@@ -73,11 +73,6 @@ RdmaHw::GetTypeId(void)
                           UintegerValue(0),
                           MakeUintegerAccessor(&RdmaHw::m_ack_interval),
                           MakeUintegerChecker<uint32_t>())
-            .AddAttribute("L2BackToZero",
-                          "Layer 2 go back to zero transmission.",
-                          BooleanValue(false),
-                          MakeBooleanAccessor(&RdmaHw::m_backto0),
-                          MakeBooleanChecker())
             .AddAttribute("RateAI",
                           "Rate increment unit in AI period",
                           DataRateValue(DataRate("5Mb/s")),
@@ -131,6 +126,16 @@ RdmaHw::GetTypeId(void)
                           BooleanValue(false),
                           MakeBooleanAccessor(&RdmaHw::m_enable_rto),
                           MakeBooleanChecker())
+            .AddAttribute("RetransmissionMode",
+                          "How lost packets are repaired: GO_BACK_N, GO_BACK_ZERO or SELECTIVE_REPEAT",
+                          EnumValue(GO_BACK_N),
+                          MakeEnumAccessor(&RdmaHw::m_retxMode),
+                          MakeEnumChecker(GO_BACK_N,
+                                          "GO_BACK_N",
+                                          GO_BACK_ZERO,
+                                          "GO_BACK_ZERO",
+                                          SELECTIVE_REPEAT,
+                                          "SELECTIVE_REPEAT"))
             .AddAttribute("SourceRouting",
                           "Tag outgoing data/ACK/NACK packets with a Source Routing "
                           "Header built by the SourceRouteCallback, instead of "
@@ -590,9 +595,9 @@ RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader& ch)
     rxQp->m_ecn_source.total++;
     rxQp->m_milestone_rx = m_ack_interval;
 
-    const int x = ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size, false);
-    if (x == 1 || x == 2 || x == 6)
-    { // generate ACK or NACK (6: re-ACK a duplicate)
+    const RxAction x = ReceiverCheckSeq(ch.udp.seq, rxQp, payload_size, false);
+    if (x == RX_ACK || x == RX_NACK || x == RX_DUPLICATE || x == RX_SACK)
+    {
         qbbHeader seqh;
         seqh.SetSeq(rxQp->ReceiverNextExpectedSeq);
         seqh.SetPG(ch.udp.pg);
@@ -629,11 +634,19 @@ RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader& ch)
             }
         }
 
-        Ptr<Packet> newp =
-            Create<Packet>(std::max(60 - 14 - 20 - (int)seqh.GetSerializedSize(), 0));
+        // a SACK adds a 4 B PSN field, filling the 60 B minimum-frame padding first
+        const int sackBytes = (x == RX_SACK) ? 4 : 0;
+        Ptr<Packet> newp = Create<Packet>(
+            std::max(60 - 14 - 20 - (int)seqh.GetSerializedSize() - sackBytes, 0) + sackBytes);
         newp->AddHeader(seqh);
+        if (x == RX_SACK)
+        {
+            RdmaSackTag sack;
+            sack.psn = ch.udp.seq;
+            newp->AddPacketTag(sack);
+        }
 
-        uint8_t l4Proto = (x == 2 ? 0xFD : 0xFC); // nack=0xFD, ack=0xFC (also the re-ACK of a duplicate)
+        uint8_t l4Proto = (x == RX_NACK ? 0xFD : 0xFC); // nack=0xFD, ack=0xFC (also the re-ACK of a duplicate)
         if (m_sourceRouting && !m_sourceRouteCb.IsNull())
         {
             // Reverse direction: this node (ch.dip) -> original sender (ch.sip).
@@ -743,7 +756,7 @@ RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader& ch)
             m_nic[nic_idx].dev->TriggerTransmit();
         }
     }
-    if (x == 1)
+    if (x == RX_ACK)
     {
         NS_ASSERT(!rxQp->m_messages.empty());
         RdmaRxQueuePair::RdmaMessage msg = rxQp->m_messages.front();
@@ -813,7 +826,16 @@ RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader& ch)
     }
     else
     {
-        if (!m_backto0)
+        if (m_retxMode == SELECTIVE_REPEAT)
+        {
+            const bool progress = qp->Acknowledge(seq);
+            RdmaSackTag sack;
+            if (p->PeekPacketTag(sack))
+                qp->Sack(sack.psn);
+            if (progress)
+                InitRto(qp);
+        }
+        else if (m_retxMode == GO_BACK_N)
         {
             if (qp->Acknowledge(seq))
             {
@@ -823,6 +845,10 @@ RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader& ch)
         else
         {
             uint64_t goback_seq = seq / m_chunk * m_chunk;
+            // the ACK of a message's last packet is not rounded down
+            if (!qp->m_messages.empty() &&
+                seq >= qp->m_messages.front().m_startSeq + qp->m_messages.front().m_size)
+                goback_seq = seq;
             if (qp->Acknowledge(goback_seq))
             {
                 InitRto(qp);
@@ -841,8 +867,10 @@ RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader& ch)
     if (ch.l3Prot == 0xFD) // NACK
     {
         //printf("SEND received NACK for flow %lu (win %u, q->m->len %lu, snd_una %lu, snd_nxt %lu) at %lu\n", qp->m_messages.front().m_flow_id, qp->m_win, qp->m_messages.size(), qp->snd_una, qp->snd_nxt, Simulator::Now().GetTimeStep());
-        // restart from the last unacknowledged sequence
-        RecoverQueue(qp);
+        if (m_retxMode == SELECTIVE_REPEAT)
+            qp->QueueRetx(seq);
+        else
+            RecoverQueue(qp);
     }
 
     // handle cnp
@@ -891,7 +919,7 @@ RdmaHw::Receive(Ptr<Packet> p, CustomHeader& ch)
     return 0;
 }
 
-int
+RdmaHw::RxAction
 RdmaHw::ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bool ooo_recursion)
 {
     uint64_t expected = q->ReceiverNextExpectedSeq;
@@ -907,12 +935,13 @@ RdmaHw::ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bo
             uint64_t ooo_seq  = nxt->first;
             uint32_t ooo_size = nxt->second;
             q->m_outOfSeqPackets.erase(nxt);
-            if (const int ret = ReceiverCheckSeq(ooo_seq, q, ooo_size, true); ret != 1 && ret != 5)
+            if (const RxAction ret = ReceiverCheckSeq(ooo_seq, q, ooo_size, true);
+                ret != RX_ACK && ret != RX_IN_ORDER)
             {
                 q->m_outOfSeqPackets[ooo_seq] = ooo_size;
                 break;
             }
-            else if (ret == 1)
+            else if (ret == RX_ACK)
             {
                 ooo_ack = true;
             }
@@ -921,20 +950,20 @@ RdmaHw::ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bo
         if (q->ReceiverNextExpectedSeq >= q->m_milestone_rx)
         {
             q->m_milestone_rx += m_ack_interval;
-            return 1; // Generate ACK
+            return RX_ACK;
         }
         else if (ooo_ack || q->ReceiverNextExpectedSeq % m_chunk == 0)
         {
-            return 1;
+            return RX_ACK;
         }
         else
         {
-            return 5;
+            return RX_IN_ORDER;
         }
     }
     else if (ooo_recursion)
     {
-        return 0;
+        return RX_OOO_STORED;
     }
     else if (seq > expected)
     {
@@ -947,12 +976,11 @@ RdmaHw::ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bo
             if (q->m_outOfSeqPackets.find(seq) == q->m_outOfSeqPackets.end())
             {
                 q->m_outOfSeqPackets[seq] = size;
-                return 0;
+                return m_retxMode == SELECTIVE_REPEAT ? RX_SACK : RX_OOO_STORED;
             }
             else
             {
-                // duplicate
-                return 3;
+                return m_retxMode == SELECTIVE_REPEAT ? RX_SACK : RX_OOO_DUPLICATE;
             }
         }
         //printf("RECV out of order and window for flow %lu (win %u, ooo.size %lu, ooo min %u, ooo max %u, q->m->len %lu, seq %lu, expected %lu) at %lu\n", q->m_messages.front().m_flow_id, q->m_win, q->m_outOfSeqPackets.size(), q->m_outOfSeqPackets.begin()->first, q->m_outOfSeqPackets.rbegin()->first, q->m_messages.size(), seq, expected, Simulator::Now().GetTimeStep());
@@ -962,15 +990,15 @@ RdmaHw::ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bo
             //printf("NACK %lu\n", q->m_messages.front().m_flow_id);
             q->m_nackTimer = Simulator::Now() + NanoSeconds(m_nack_interval*1000);
             q->m_lastNACK = expected;
-            if (m_backto0)
+            if (m_retxMode == GO_BACK_ZERO)
             {
                 q->ReceiverNextExpectedSeq = q->ReceiverNextExpectedSeq / m_chunk * m_chunk;
             }
-            return 2;
+            return RX_NACK;
         }
         else
         {
-            return 4;
+            return RX_NO_REPLY;
         }
     }
     else
@@ -979,7 +1007,7 @@ RdmaHw::ReceiverCheckSeq(uint64_t seq, Ptr<RdmaRxQueuePair> q, uint32_t size, bo
         // responder must, answer it with an ACK of the current expected PSN:
         // otherwise a lost final ACK leaves the sender retransmitting the same
         // window forever after each timeout (go-back-N).
-        return 6;
+        return RX_DUPLICATE;
     }
 }
 
@@ -1135,6 +1163,19 @@ RdmaHw::RedistributeQp()
 Ptr<Packet>
 RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp)
 {
+    if (!qp->m_retx.empty() && !qp->m_messages.empty())
+    {
+        const uint64_t s = *qp->m_retx.begin();
+        qp->m_retx.erase(qp->m_retx.begin());
+        const auto& msg = qp->m_messages.front();
+        const uint64_t end = msg.m_startSeq + msg.m_size;
+        const uint32_t sz = static_cast<uint32_t>(std::min<uint64_t>(m_mtu, end > s ? end - s : 1));
+        Ptr<Packet> rp = GenDataPacket(qp, sz, true, static_cast<int64_t>(s));
+        qp->m_ipid++;
+        if (qp->m_rtoEvent.IsExpired())
+            InitRto(qp);
+        return rp;
+    }
     uint64_t payload_size = qp->GetBytesLeft();
     if ((uint64_t)m_mtu < payload_size)
     {
@@ -1185,7 +1226,15 @@ void RdmaHw::RtoHandler(Ptr<RdmaQueuePair> qp)
 {
     if (qp->snd_nxt > qp->snd_una) {  // still have unacked data
         //printf("RtoHandler RecoverQueue for %u -> %u, flow_id %lu, left %lu, snd_nxt %lu, snd_una %lu, %lu\n", qp->m_src, qp->m_dest, qp->m_messages.front().m_flow_id, qp->GetBytesLeft(), qp->snd_nxt, qp->snd_una, Simulator::Now().GetTimeStep());
-        RecoverQueue(qp);  // reset snd_nxt = snd_una
+        if (m_retxMode == SELECTIVE_REPEAT)
+        {
+            qp->QueueMissing(m_mtu);
+            InitRto(qp);
+        }
+        else
+        {
+            RecoverQueue(qp);
+        }
         uint32_t nic_idx = GetNicIdxOfQp(qp);
         m_nic[nic_idx].dev->TriggerTransmit();
     }
@@ -1267,12 +1316,12 @@ RdmaHw::BuildTelemetryHeader(const std::vector<uint16_t>& path,
     return true;
 }
 
-Ptr<Packet> RdmaHw::GenDataPacket(Ptr<RdmaQueuePair> qp, uint32_t pkt_size, bool recordExpectedHits)
+Ptr<Packet> RdmaHw::GenDataPacket(Ptr<RdmaQueuePair> qp, uint32_t pkt_size, bool recordExpectedHits, int64_t seq)
 {
     Ptr<Packet> p = Create<Packet>(pkt_size);
     // add SimpleSeqTsHeader
     SimpleSeqTsHeader seqTs;
-    seqTs.SetSeq(qp->snd_nxt);
+    seqTs.SetSeq(seq >= 0 ? static_cast<uint64_t>(seq) : qp->snd_nxt);
     seqTs.SetPG(qp->m_pg);
     p->AddHeader(seqTs);
     // add udp header

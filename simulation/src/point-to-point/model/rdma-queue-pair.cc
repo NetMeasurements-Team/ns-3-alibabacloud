@@ -121,6 +121,10 @@ RdmaQueuePair::GetBytesLeft()
     {
         actual_size = size - snd_nxt;
     }
+    if (actual_size == 0 && !m_retx.empty())
+    {
+        return 1;
+    }
     return actual_size;
 }
 
@@ -176,9 +180,35 @@ RdmaQueuePair::Acknowledge(uint64_t ack)
         {
             snd_nxt = snd_una;  // needed because of the Rto mechanism
         }
+        m_sacked.erase(m_sacked.begin(), m_sacked.lower_bound(snd_una));
+        m_retx.erase(m_retx.begin(), m_retx.lower_bound(snd_una));
         return true;
     }
     return false;
+}
+
+void
+RdmaQueuePair::Sack(uint64_t psn)
+{
+    if (psn < snd_una || psn >= snd_nxt)
+        return;
+    m_sacked.insert(psn);
+    m_retx.erase(psn);
+}
+
+void
+RdmaQueuePair::QueueMissing(uint32_t mtu)
+{
+    for (uint64_t s = snd_una; s < snd_nxt; s += mtu)
+        if (!m_sacked.count(s))
+            m_retx.insert(s);
+}
+
+void
+RdmaQueuePair::QueueRetx(uint64_t psn)
+{
+    if (psn >= snd_una && psn < snd_nxt && !m_sacked.count(psn))
+        m_retx.insert(psn);
 }
 
 uint64_t
@@ -194,6 +224,8 @@ RdmaQueuePair::GetOnTheFly()
 bool
 RdmaQueuePair::IsWinBound()
 {
+    if (!m_retx.empty())
+        return false;
     uint64_t w = GetWin();
     return w != 0 && GetOnTheFly() >= w;
 }

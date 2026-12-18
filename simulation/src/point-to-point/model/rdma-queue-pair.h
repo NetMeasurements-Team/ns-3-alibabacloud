@@ -10,6 +10,7 @@
 
 #include <mutex>
 #include <queue>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,8 @@ class RdmaQueuePair : public Object
     uint16_t sport, dport;
     uint32_t m_src, m_dest;
     uint64_t snd_nxt, snd_una; // next seq to send, the highest unacked seq
+    std::set<uint64_t> m_sacked;
+    std::set<uint64_t> m_retx;
     uint16_t m_pg;
     uint16_t m_ipid;
     uint32_t m_win;      // bound of on-the-fly packets
@@ -78,6 +81,9 @@ class RdmaQueuePair : public Object
     void SetDest(uint32_t dest);
     uint32_t GetHash(void);
     bool Acknowledge(uint64_t ack);
+    void Sack(uint64_t psn);
+    void QueueMissing(uint32_t mtu);
+    void QueueRetx(uint64_t psn);
     uint64_t GetOnTheFly();
     bool IsWinBound();
     /**
