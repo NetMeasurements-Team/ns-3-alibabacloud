@@ -15,6 +15,8 @@
 #include "ns3/sr-header.h"
 #include "ns3/telemetry-header.h"
 #include "ns3/simulator.h"
+#include "ns3/node-list.h"
+#include <algorithm>
 #include <cmath>
 
 #define DEBUG 1
@@ -75,11 +77,17 @@ TypeId SwitchNode::GetTypeId (void)
             BooleanValue(false),
             MakeBooleanAccessor(&SwitchNode::m_sourceRouting),
             MakeBooleanChecker())
+    .AddAttribute("OppStateful",
+            "OmniPath Ping: keep an OP cache on this switch (false = stateless top tier)",
+            BooleanValue(true),
+            MakeBooleanAccessor(&SwitchNode::m_oppStateful),
+            MakeBooleanChecker())
   ;
   return tid;
 }
 
 SwitchNode::SwitchNode(){
+	m_oppStateful = true;
 	m_telemetryCounting = false;
 	m_telemetryNoIndex = 0;
 	m_telemetryOutOfRange = 0;
@@ -229,9 +237,52 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 	if (m_telemetryCounting){
 		CountTelemetry(ch);
 	}
+	ActiveMeasurement &am = ActiveMeasurement::Get();
+	const bool isOppPkt = am.IsOpp() && ch.l3Prot == 0x11 && (ch.udp.seq & ActiveMeasurement::OPP_MARK);
+	if (isOppPkt && !(ch.udp.seq & ActiveMeasurement::OPP_ACK_MARK)){
+		OppTag tag;
+		if (p->PeekPacketTag(tag)){
+			if (tag.isPhase2 && !OppHasLoopAcl(tag.tokenId)){
+				am.OppCountSwitchPacket(false);
+				return; // Phase 2 ACL: unauthorized switch drops probe immediately
+			}
+			if (m_oppStateful){
+				auto it = m_oppCache.find(tag.tokenId);
+				if (it != m_oppCache.end() && tag.tokenSeq == it->second.seq
+				    && !it->second.expired && tag.remHop != it->second.remHop){
+					am.OppCountSwitchPacket(false);
+					it->second.loop = true;
+					return; // Forwarding loop detected even if next-hop lookup fails
+				}
+			}
+		}
+	}
 	int idx = GetOutDev(p, ch);
 	if (idx >= 0){
 		NS_ASSERT_MSG(m_devices[idx]->IsLinkUp(), "The routing table look up should return link that is up");
+
+		FlowIdTag t;
+		p->PeekPacketTag(t);
+		uint32_t inDev = t.GetFlowId();
+
+		if (isOppPkt){
+			if (ch.udp.seq & ActiveMeasurement::OPP_ACK_MARK){
+				am.OppCountSwitchPacket(true);
+				if (m_oppStateful){
+					OppOnAck(p, ch, inDev);
+					return;
+				}
+			} else {
+				am.OppCountSwitchPacket(false);
+				OppTag tag;
+				if (m_oppStateful && !OppOnProbe(p, ch, inDev, idx))
+					return;
+				if (p->RemovePacketTag(tag)){
+					tag.enqTime = Simulator::Now().GetNanoSeconds();
+					p->AddPacketTag(tag);
+				}
+			}
+		}
 
 		// Advance the SRH pointer to the next segment before forwarding, the
 		// same raw-buffer-patch idiom used below for the INT header: no
@@ -256,9 +307,6 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 		                "Ordinary switches support only data priority 3 and control priority 0");
 
 		// admission control
-		FlowIdTag t;
-		p->PeekPacketTag(t);
-		uint32_t inDev = t.GetFlowId();
 		if (qIndex != 0){ //not highest priority
 			if (m_mmu->CheckIngressAdmission(inDev, qIndex, p->GetSize()) && m_mmu->CheckEgressAdmission(idx, qIndex, p->GetSize())){			// Admission control
 				m_mmu->UpdateIngressAdmission(inDev, qIndex, p->GetSize());
@@ -274,6 +322,200 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 	{
 		return; // Drop
 	}
+}
+
+uint32_t SwitchNode::PortPeer(uint32_t port){
+	if (m_portPeer.size() != GetNDevices()){
+		m_portPeer.assign(GetNDevices(), MeasLink::NONE);
+		for (uint32_t i = 1; i < GetNDevices(); i++){
+			Ptr<Channel> c = m_devices[i]->GetChannel();
+			if (!c)
+				continue;
+			for (std::size_t k = 0; k < c->GetNDevices(); k++){
+				Ptr<NetDevice> d = c->GetDevice(k);
+				if (d != m_devices[i] && d->GetNode())
+					m_portPeer[i] = d->GetNode()->GetId();
+			}
+		}
+	}
+	return port < m_portPeer.size() ? m_portPeer[port] : MeasLink::NONE;
+}
+
+void SwitchNode::OppAddLoopAcl(uint32_t tokenId){
+	std::lock_guard<std::mutex> g(m_oppAclMutex);
+	m_oppLoopAcl.insert(tokenId);
+}
+
+void SwitchNode::OppClearLoopAcl(uint32_t tokenId){
+	std::lock_guard<std::mutex> g(m_oppAclMutex);
+	m_oppLoopAcl.erase(tokenId);
+}
+
+bool SwitchNode::OppHasLoopAcl(uint32_t tokenId) const{
+	std::lock_guard<std::mutex> g(m_oppAclMutex);
+	return m_oppLoopAcl.count(tokenId) > 0;
+}
+
+void SwitchNode::ForwardGenerated(Ptr<Packet> p){
+	CustomHeader ch(CustomHeader::L2_Header | CustomHeader::L3_Header | CustomHeader::L4_Header);
+	ch.getInt = 1;
+	p->PeekHeader(ch);
+	int idx = GetOutDev(p, ch);
+	if (idx < 0 || !m_devices[idx]->IsLinkUp())
+		return;
+	if (m_sourceRouting && ch.srh.present){
+		uint8_t* buf = p->GetBuffer();
+		SrHeader::AdvancePtrInPlace(&buf[PppHeader::GetStaticSize() + 20]);
+	}
+	p->AddPacketTag(FlowIdTag(idx));
+	m_bytes[idx][idx][0] += p->GetSize();
+	m_devices[idx]->SwitchSend(0, p, ch);
+}
+
+bool SwitchNode::OppOnProbe(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int outDev){
+	OppTag tag;
+	if (!p->PeekPacketTag(tag) || !ch.srh.present || ch.srh.ptr < 1)
+		return true;
+	ActiveMeasurement &am = ActiveMeasurement::Get();
+	std::vector<uint16_t> key;
+	for (int k = int(ch.srh.ptr) - 2; k >= 0; k--)
+		key.push_back(ch.srh.segs[k]);
+	key.push_back(static_cast<uint16_t>(ActiveMeasurement::NodeIdOfIp(ch.sip)));
+
+	size_t before = m_oppCache.size();
+	OppEntry &e = m_oppCache[tag.tokenId];
+	if (m_oppCache.size() != before)
+		am.OppReportCacheSize(GetId(), m_oppCache.size());
+	if (tag.tokenSeq > e.seq){
+		Simulator::Cancel(e.exp);
+		e.seq = tag.tokenSeq;
+		e.remHop = tag.remHop;
+		e.expired = false;
+		e.loop = false;
+		e.aggs.clear();
+		e.sip = ch.sip;
+		e.dip = ch.dip;
+		e.sport = ch.udp.sport;
+		e.dport = ch.udp.dport;
+		e.exp = Simulator::Schedule(NanoSeconds(uint64_t(tag.remHop) * am.cfg.oppTExpireNs),
+		                            &SwitchNode::OppExpire, this, tag.tokenId, tag.tokenSeq);
+	} else if (tag.tokenSeq == e.seq && !e.expired){
+		if (tag.remHop != e.remHop){
+			e.loop = true;
+			return false; // drop looping probe
+		}
+	} else {
+		return false;
+	}
+	OppAgg &a = e.aggs[key];
+	a.expect++;
+	a.pend[outDev]++;
+	if (uint32_t(ch.srh.ptr) + 1 < ch.srh.numSegments)
+		a.beyond[outDev] = ch.srh.segs[ch.srh.ptr + 1];
+	if (tag.prevQDelay >= a.maxQ){
+		a.maxQ = tag.prevQDelay;
+		a.cong = tag.prevLink;
+	}
+	return true;
+}
+
+void SwitchNode::OppOnAck(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev){
+	OppTag tag;
+	if (!p->PeekPacketTag(tag) || !ch.srh.present)
+		return;
+	auto it = m_oppCache.find(tag.tokenId);
+	if (it == m_oppCache.end())
+		return;
+	OppEntry &e = it->second;
+	if (tag.tokenSeq != e.seq || e.expired)
+		return;
+	std::vector<uint16_t> key(ch.srh.segs + ch.srh.ptr, ch.srh.segs + ch.srh.numSegments);
+	auto ait = e.aggs.find(key);
+	if (ait == e.aggs.end() || ait->second.sent)
+		return;
+	OppAgg &a = ait->second;
+	uint32_t &pend = a.pend[inDev];
+	pend -= std::min(pend, tag.covered);
+	a.covered += tag.covered;
+	a.acked += tag.acked;
+	if (tag.maxQDelay >= a.maxQ){
+		a.maxQ = tag.maxQDelay;
+		a.cong = tag.congLink;
+	}
+	if (tag.faultyLink.Valid()){
+		if (!a.faulty.Valid() || m_rand->GetValue() < 0.5){
+			a.faulty = tag.faultyLink;
+			a.faultyNext = tag.faultyNext;
+		}
+	}
+	a.loop = a.loop || tag.loop;
+	if (a.covered >= a.expect){
+		OppEmitAck(tag.tokenId, key, a, e);
+		bool allSent = true;
+		for (const auto &kv : e.aggs){
+			if (!kv.second.sent){
+				allSent = false;
+				break;
+			}
+		}
+		if (allSent){
+			Simulator::Cancel(e.exp);
+			e.aggs.clear();
+		}
+	}
+}
+
+void SwitchNode::OppEmitAck(uint32_t token, const std::vector<uint16_t> &key, OppAgg &a, OppEntry &e){
+	ActiveMeasurement &am = ActiveMeasurement::Get();
+	OppTag t;
+	t.isAck = 1;
+	t.tokenId = token;
+	t.tokenSeq = e.seq;
+	t.covered = a.expect;
+	t.acked = a.acked;
+	t.maxQDelay = a.maxQ;
+	t.congLink = a.cong;
+	t.faultyLink = a.faulty;
+	t.faultyNext = a.faultyNext;
+	t.loop = (a.loop || e.loop) ? 1 : 0;
+	std::vector<uint16_t> segs;
+	segs.push_back(static_cast<uint16_t>(GetId()));
+	segs.insert(segs.end(), key.begin(), key.end());
+	Ptr<Packet> p = ActiveMeasurement::BuildUdpPacket(e.dip, e.sip, e.dport, e.sport, am.cfg.ackPg,
+	        ActiveMeasurement::OPP_MARK | ActiveMeasurement::OPP_ACK_MARK, segs, am.cfg.oppProbeSize);
+	p->AddPacketTag(t);
+	a.sent = true;
+	ForwardGenerated(p);
+}
+
+void SwitchNode::OppExpire(uint32_t token, uint32_t seq){
+	auto it = m_oppCache.find(token);
+	if (it == m_oppCache.end())
+		return;
+	OppEntry &e = it->second;
+	if (e.seq != seq || e.expired)
+		return;
+	e.expired = true;
+	for (auto &kv : e.aggs){
+		OppAgg &a = kv.second;
+		if (a.sent)
+			continue;
+		std::vector<uint32_t> missing;
+		for (auto &pp : a.pend)
+			if (pp.second > 0)
+				missing.push_back(pp.first);
+		if (!missing.empty()){
+			uint32_t port = missing[m_rand->GetInteger(0, missing.size() - 1)];
+			a.faulty = MeasLink(GetId(), PortPeer(port));
+			a.faultyNext = MeasLink::NONE;
+			Ptr<SwitchNode> peer = DynamicCast<SwitchNode>(NodeList::GetNode(PortPeer(port)));
+			if (peer && !peer->IsOppStateful() && a.beyond.count(port))
+				a.faultyNext = a.beyond[port];
+		}
+		a.covered = a.expect;
+		OppEmitAck(token, kv.first, a, e);
+	}
+	e.aggs.clear();
 }
 
 uint32_t SwitchNode::EcmpHash(const uint8_t* key, size_t len, uint32_t seed) {
@@ -340,6 +582,21 @@ bool SwitchNode::SwitchReceiveFromDevice(Ptr<NetDevice> device, Ptr<Packet> pack
 void SwitchNode::SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Packet> p){
 	FlowIdTag t;
 	p->PeekPacketTag(t);
+	ActiveMeasurement &am = ActiveMeasurement::Get();
+	if (am.IsOpp()){
+		OppTag tag;
+		if (p->PeekPacketTag(tag) && !tag.isAck){
+			p->RemovePacketTag(tag);
+			uint64_t qdelay = Simulator::Now().GetNanoSeconds() - tag.enqTime;
+			if (m_oppStateful || qdelay >= tag.prevQDelay){
+				tag.prevQDelay = qdelay;
+				tag.prevLink = MeasLink(GetId(), PortPeer(ifIndex));
+			}
+			if (tag.remHop > 0)
+				tag.remHop--;
+			p->AddPacketTag(tag);
+		}
+	}
 	if (qIndex != 0){
 		uint32_t inDev = t.GetFlowId();
 		m_mmu->RemoveFromIngressAdmission(inDev, qIndex, p->GetSize());

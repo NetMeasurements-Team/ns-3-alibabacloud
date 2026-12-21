@@ -7,6 +7,11 @@
 #include "qbb-net-device.h"
 #include "switch-mmu.h"
 #include "pint.h"
+#include "active-measurement.h"
+#include "ns3/event-id.h"
+#include <map>
+#include <mutex>
+#include <unordered_set>
 #include "ns3/random-variable-stream.h"
 
 namespace ns3 {
@@ -54,6 +59,44 @@ protected:
 	uint64_t m_telemetryNoHeader;     // source-routed packet carrying no telemetry header
 	uint64_t m_srPtrOutOfRange;       // SRH pointer past the segment list: dropped, not forwarded
 	uint64_t m_srSelfMismatch;        // segs[ptr-1] != this switch's own id: header describes a different route
+
+	bool m_oppStateful;
+	struct OppAgg {
+		uint32_t expect = 0, covered = 0, acked = 0;
+		uint64_t maxQ = 0;
+		MeasLink cong, faulty;
+		uint32_t faultyNext = MeasLink::NONE;
+		bool loop = false, sent = false;
+		std::map<uint32_t, uint32_t> beyond;
+		std::map<uint32_t, uint32_t> pend;
+	};
+	struct OppEntry {
+		uint32_t seq = 0;
+		uint8_t remHop = 0;
+		bool expired = false, loop = false;
+		uint32_t sip = 0, dip = 0;
+		uint16_t sport = 0, dport = 0;
+		EventId exp;
+		std::map<std::vector<uint16_t>, OppAgg> aggs;
+	};
+	std::unordered_map<uint32_t, OppEntry> m_oppCache;
+	mutable std::mutex m_oppAclMutex;
+	std::unordered_set<uint32_t> m_oppLoopAcl;
+	std::vector<uint32_t> m_portPeer;
+
+
+	uint32_t PortPeer(uint32_t port);
+public:
+	bool IsOppStateful() const { return m_oppStateful; }
+	void OppAddLoopAcl(uint32_t tokenId);
+	void OppClearLoopAcl(uint32_t tokenId);
+	bool OppHasLoopAcl(uint32_t tokenId) const;
+protected:
+	bool OppOnProbe(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int outDev);
+	void OppOnAck(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev);
+	void OppEmitAck(uint32_t token, const std::vector<uint16_t> &key, OppAgg &a, OppEntry &e);
+	void OppExpire(uint32_t token, uint32_t seq);
+	void ForwardGenerated(Ptr<Packet> p);
 
 private:
 	int GetOutDev(Ptr<const Packet>, CustomHeader &ch);

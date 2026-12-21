@@ -210,6 +210,8 @@ class RdmaHw : public Object
     // Node id on the far end of the link this NIC plugs into, i.e. the switch (or
     // NVSwitch) a packet sent from it lands on. UINT32_MAX if unresolvable.
     uint32_t GetPeerNodeIdOfNic(uint32_t nicIdx);
+    uint32_t GetNicIdxByPeer(uint32_t peer);
+    void SendMeasPacket(Ptr<Packet> p, uint32_t nicIdx, uint32_t pfcClass);
 
     static uint16_t LookupTelemetryIdx(const std::vector<std::pair<uint16_t, uint16_t>>* idx,
                                        uint16_t switchId);

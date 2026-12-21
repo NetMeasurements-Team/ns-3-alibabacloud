@@ -98,6 +98,8 @@ RdmaEgressQueue::RdmaEgressQueue()
     // m_ackQ = CreateObject<RedQueue>();
     m_ackQ->SetAttribute("MaxBytes",
                          UintegerValue(0xffffffff)); // queue limit is on a higher level, not here
+    m_measQ = CreateObject<SimpleDropTailQueue>();
+    m_measQ->SetAttribute("MaxBytes", UintegerValue(0xffffffff));
 }
 
 std::pair<Ptr<RdmaQueuePair>, Ptr<Packet>>
@@ -110,6 +112,14 @@ RdmaEgressQueue::DoRoundRobin(bool paused[], int& state)
         Ptr<Packet> p = m_ackQ->Dequeue();
         m_traceRdmaDequeue(p, 0);
         // there is no qp for high prio.
+        return std::pair<Ptr<RdmaQueuePair>, Ptr<Packet>>(nullptr, p);
+    }
+    if (!paused[m_measPfcClass] && m_measQ->GetNPackets() > 0)
+    {
+        state = -1;
+        m_qlast = -1;
+        Ptr<Packet> p = m_measQ->Dequeue();
+        m_traceRdmaDequeue(p, m_measPfcClass);
         return std::pair<Ptr<RdmaQueuePair>, Ptr<Packet>>(nullptr, p);
     }
     if (m_qpGrp->m_qps.size() == 0)
@@ -223,6 +233,13 @@ RdmaEgressQueue::EnqueueHighPrioQ(Ptr<Packet> p)
 {
     m_traceRdmaEnqueue(p, 0);
     m_ackQ->Enqueue(p);
+}
+
+void
+RdmaEgressQueue::EnqueueMeasQ(Ptr<Packet> p)
+{
+    m_traceRdmaEnqueue(p, m_measPfcClass);
+    m_measQ->Enqueue(p);
 }
 
 void
@@ -996,6 +1013,13 @@ QbbNetDevice::RdmaEnqueueHighPrioQ(Ptr<Packet> p)
 {
     m_traceEnqueue(p, 0);
     m_rdmaEQ->EnqueueHighPrioQ(p);
+}
+
+void
+QbbNetDevice::RdmaEnqueueMeasQ(Ptr<Packet> p)
+{
+    m_traceEnqueue(p, 3);
+    m_rdmaEQ->EnqueueMeasQ(p);
 }
 
 void

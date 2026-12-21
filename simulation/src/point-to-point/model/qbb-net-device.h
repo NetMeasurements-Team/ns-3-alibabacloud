@@ -46,6 +46,8 @@ class RdmaEgressQueue : public Object
     int m_qlast;  // This value is not thread safe if not pointing to high prio.
     uint32_t m_rrlast;
     Ptr<SimpleDropTailQueue> m_ackQ; // highest priority queue
+    Ptr<SimpleDropTailQueue> m_measQ;
+    uint32_t m_measPfcClass = 3;
     // Ptr<RedQueue> m_ackQ;
     Ptr<RdmaQueuePairGroup> m_qpGrp; // queue pairs
 
@@ -90,6 +92,7 @@ class RdmaEgressQueue : public Object
     Ptr<RdmaQueuePair> GetQp(uint32_t i);
     void RecoverQueue(uint32_t i);
     void EnqueueHighPrioQ(Ptr<Packet> p);
+    void EnqueueMeasQ(Ptr<Packet> p);
     void CleanHighPrio(TracedCallback<Ptr<const Packet>, uint32_t> dropCb);
 
     TracedCallback<Ptr<const Packet>, uint32_t> m_traceRdmaEnqueue;
@@ -226,6 +229,7 @@ class QbbNetDevice : public PointToPointNetDevice
   public:
     Ptr<RdmaEgressQueue> m_rdmaEQ;
     void RdmaEnqueueHighPrioQ(Ptr<Packet> p);
+    void RdmaEnqueueMeasQ(Ptr<Packet> p);
     void SendCallback(Ptr<Packet> Packet);
     // callback for send packet finish in RDMA
     typedef Callback<int, Ptr<Packet>, CustomHeader&> RdmaSentCb;

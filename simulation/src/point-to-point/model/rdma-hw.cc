@@ -1,5 +1,7 @@
 #include "rdma-hw.h"
 
+#include "active-measurement.h"
+
 #include "cn-header.h"
 #include "ppp-header.h"
 #include "qbb-header.h"
@@ -546,6 +548,10 @@ RdmaHw::DeleteRxQp(uint32_t dip, uint16_t pg, uint16_t dport)
 int
 RdmaHw::SendPacketComplete(Ptr<Packet> p, CustomHeader& ch)
 {
+    if (ch.udp.seq & ActiveMeasurement::OPP_MARK)
+    {
+        return 0;
+    }
     uint16_t qIndex = ch.udp.pg;
     uint16_t port = ch.udp.sport;
     // uint8_t cnp = (ch.flags >> qbbHeader::FLAG_CNP) & 1;
@@ -900,6 +906,11 @@ RdmaHw::ReceiveAck(Ptr<Packet> p, CustomHeader& ch)
 int
 RdmaHw::Receive(Ptr<Packet> p, CustomHeader& ch)
 {
+    if (ActiveMeasurement::Get().cfg.type != MeasType::NONE &&
+        ActiveMeasurement::Get().HostReceive(this, p, ch))
+    {
+        return 0;
+    }
     if (ch.l3Prot == 0x11)
     { // UDP
         ReceiveUdp(p, ch);
@@ -1171,6 +1182,8 @@ RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp)
         const uint64_t end = msg.m_startSeq + msg.m_size;
         const uint32_t sz = static_cast<uint32_t>(std::min<uint64_t>(m_mtu, end > s ? end - s : 1));
         Ptr<Packet> rp = GenDataPacket(qp, sz, true, static_cast<int64_t>(s));
+        if (ActiveMeasurement::Get().IsOpp())
+            ActiveMeasurement::Get().HostDataSent();
         qp->m_ipid++;
         if (qp->m_rtoEvent.IsExpired())
             InitRto(qp);
@@ -1182,6 +1195,8 @@ RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp)
         payload_size = m_mtu;
     }
     Ptr<Packet> p = GenDataPacket(qp, payload_size);
+    if (ActiveMeasurement::Get().IsOpp())
+        ActiveMeasurement::Get().HostDataSent();
 
     // update state
     qp->snd_nxt += payload_size;
@@ -1274,6 +1289,32 @@ RdmaHw::GetPeerNodeIdOfNic(uint32_t nicIdx)
             return d->GetNode()->GetId();
     }
     return UINT32_MAX;
+}
+
+uint32_t
+RdmaHw::GetNicIdxByPeer(uint32_t peer)
+{
+    for (uint32_t i = 0; i < m_nic.size(); i++)
+    {
+        if (m_nic[i].dev && GetPeerNodeIdOfNic(i) == peer)
+            return i;
+    }
+    return UINT32_MAX;
+}
+
+void
+RdmaHw::SendMeasPacket(Ptr<Packet> p, uint32_t nicIdx, uint32_t pfcClass)
+{
+    if (nicIdx >= m_nic.size() || !m_nic[nicIdx].dev)
+        return;
+    if (pfcClass == 0)
+        m_nic[nicIdx].dev->RdmaEnqueueHighPrioQ(p);
+    else
+    {
+        m_nic[nicIdx].dev->GetRdmaQueue()->m_measPfcClass = pfcClass;
+        m_nic[nicIdx].dev->RdmaEnqueueMeasQ(p);
+    }
+    m_nic[nicIdx].dev->TriggerTransmit();
 }
 
 uint16_t
