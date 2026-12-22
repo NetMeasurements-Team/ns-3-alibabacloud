@@ -660,7 +660,8 @@ RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader& ch)
             // acknowledging, so it may take a different equal-cost path.
             std::vector<uint16_t> path =
                 m_sourceRouteCb(IpToNodeId(ch.dip), IpToNodeId(ch.sip),
-                                GetPeerNodeIdOfNic(GetNicIdxOfRxQp(rxQp)));
+                                GetPeerNodeIdOfNic(GetNicIdxOfRxQp(rxQp)),
+                                (uint64_t(l4Proto) << 32) | (uint64_t(ch.udp.dport) << 16) | ch.udp.sport);
             if (!path.empty())
             {
                 // sip/dip/sport/dport reversed relative to the original data
@@ -1382,7 +1383,8 @@ Ptr<Packet> RdmaHw::GenDataPacket(Ptr<RdmaQueuePair> qp, uint32_t pkt_size, bool
         // than sampled. On a dual-ToR topology the two differ about half the time.
         std::vector<uint16_t> path =
             m_sourceRouteCb(IpToNodeId(qp->sip.Get()), IpToNodeId(qp->dip.Get()),
-                            GetPeerNodeIdOfNic(GetNicIdxOfQp(qp)));
+                            GetPeerNodeIdOfNic(GetNicIdxOfQp(qp)),
+                            (uint64_t(l4Proto) << 32) | (uint64_t(qp->sport) << 16) | qp->dport);
         if (!path.empty())
         {
             // Record against the real protocol (0x11) before it's possibly

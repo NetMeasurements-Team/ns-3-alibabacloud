@@ -145,7 +145,7 @@ class RdmaHw : public Object
     // (srcNodeId, dstNodeId, firstHopNodeId). The third argument is the node the
     // packet will actually reach first, resolved from the NIC this QP transmits
     // from -- not a guess. UINT32_MAX means "unknown, sample one".
-    typedef Callback<std::vector<uint16_t>, uint32_t, uint32_t, uint32_t> SourceRouteCallback;
+    typedef Callback<std::vector<uint16_t>, uint32_t, uint32_t, uint32_t, uint64_t> SourceRouteCallback;
     SourceRouteCallback m_sourceRouteCb;
     void SetSourceRouteCb(SourceRouteCallback cb)
     {
