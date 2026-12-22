@@ -165,6 +165,7 @@ class QbbNetDevice : public PointToPointNetDevice
     void SwitchAsHostTransmitComplete(void);
 
     void SendPfc(uint32_t qIndex, uint32_t type); // type: 0 = pause, 1 = resume
+    bool IsPaused(uint32_t qIndex) const { return qIndex < qCnt && m_paused[qIndex]; }
     Ptr<Packet> NICSendPfc(uint32_t qIndex, uint32_t type);
 
     TracedCallback<Ptr<const Packet>, uint32_t> m_traceEnqueue;

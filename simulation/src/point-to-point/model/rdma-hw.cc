@@ -1185,6 +1185,13 @@ RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp)
         Ptr<Packet> rp = GenDataPacket(qp, sz, true, static_cast<int64_t>(s));
         if (ActiveMeasurement::Get().IsOpp())
             ActiveMeasurement::Get().HostDataSent();
+        else if (ActiveMeasurement::Get().IsSs() && msg.m_measFlow != 0)
+        {
+            SsFlowTag t;
+            t.flow = msg.m_measFlow;
+            t.last = msg.m_measLast && s + sz >= end;
+            rp->AddPacketTag(t);
+        }
         qp->m_ipid++;
         if (qp->m_rtoEvent.IsExpired())
             InitRto(qp);
@@ -1198,6 +1205,15 @@ RdmaHw::GetNxtPacket(Ptr<RdmaQueuePair> qp)
     Ptr<Packet> p = GenDataPacket(qp, payload_size);
     if (ActiveMeasurement::Get().IsOpp())
         ActiveMeasurement::Get().HostDataSent();
+    else if (ActiveMeasurement::Get().IsSs() && !qp->m_messages.empty()
+             && qp->m_messages.front().m_measFlow != 0)
+    {
+        const auto& msg = qp->m_messages.front();
+        SsFlowTag t;
+        t.flow = msg.m_measFlow;
+        t.last = msg.m_measLast && qp->snd_nxt + payload_size >= msg.m_startSeq + msg.m_size;
+        p->AddPacketTag(t);
+    }
 
     // update state
     qp->snd_nxt += payload_size;
@@ -1316,6 +1332,13 @@ RdmaHw::SendMeasPacket(Ptr<Packet> p, uint32_t nicIdx, uint32_t pfcClass)
         m_nic[nicIdx].dev->RdmaEnqueueMeasQ(p);
     }
     m_nic[nicIdx].dev->TriggerTransmit();
+}
+
+void
+RdmaHw::NotifyFlowAnnounce(Ptr<RdmaQueuePair> qp, uint64_t flow, uint64_t pkts)
+{
+    if (ActiveMeasurement::Get().IsSs())
+        ActiveMeasurement::Get().HostFlowAnnounce(this, qp, flow, pkts);
 }
 
 uint16_t

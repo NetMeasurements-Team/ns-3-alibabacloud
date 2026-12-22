@@ -212,6 +212,7 @@ class RdmaHw : public Object
     uint32_t GetPeerNodeIdOfNic(uint32_t nicIdx);
     uint32_t GetNicIdxByPeer(uint32_t peer);
     void SendMeasPacket(Ptr<Packet> p, uint32_t nicIdx, uint32_t pfcClass);
+    void NotifyFlowAnnounce(Ptr<RdmaQueuePair> qp, uint64_t flow, uint64_t pkts);
 
     static uint16_t LookupTelemetryIdx(const std::vector<std::pair<uint16_t, uint16_t>>* idx,
                                        uint16_t switchId);

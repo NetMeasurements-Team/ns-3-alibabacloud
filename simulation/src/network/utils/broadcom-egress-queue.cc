@@ -32,6 +32,9 @@ namespace ns3 {
 
 	NS_OBJECT_ENSURE_REGISTERED(BEgressQueue);
 
+	uint32_t BEgressQueue::s_strictQueue = 0;
+	uint32_t BEgressQueue::s_strictPfcClass = 3;
+
 	TypeId BEgressQueue::GetTypeId(void)
 	{
 		static TypeId tid = TypeId("ns3::BEgressQueue")
@@ -105,10 +108,16 @@ namespace ns3 {
 		bool found = false;
 		uint32_t qIndex;
 
+		const uint32_t sq = s_strictQueue;
 		if (m_queues[0]->GetNPackets() > 0) //0 is the highest priority
 		{
 			found = true;
 			qIndex = 0;
+		}
+		else if (sq != 0 && sq < qCnt && !paused[sq] && !paused[s_strictPfcClass] && m_queues[sq]->GetNPackets() > 0)
+		{
+			found = true;
+			qIndex = sq;
 		}
 		else
 		{
@@ -116,7 +125,10 @@ namespace ns3 {
 			{
 				for (qIndex = 1; qIndex <= qCnt; qIndex++)
 				{
-					if (!paused[(qIndex + m_rrlast) % qCnt] && m_queues[(qIndex + m_rrlast) % qCnt]->GetNPackets() > 0)  //round robin
+					const uint32_t cand = (qIndex + m_rrlast) % qCnt;
+					if (sq != 0 && cand == sq)
+						continue;
+					if (!paused[cand] && m_queues[cand]->GetNPackets() > 0)  //round robin
 					{
 						found = true;
 						break;
@@ -131,7 +143,7 @@ namespace ns3 {
 			m_traceBeqDequeue(p, qIndex);
 			m_bytesInQueueTotal -= p->GetSize();
 			m_bytesInQueue[qIndex] -= p->GetSize();
-			if (qIndex != 0)
+			if (qIndex != 0 && qIndex != sq)
 			{
 				m_rrlast = qIndex;
 			}

@@ -16,6 +16,7 @@
 #include "ns3/telemetry-header.h"
 #include "ns3/simulator.h"
 #include "ns3/node-list.h"
+#include "ns3/broadcom-egress-queue.h"
 #include <algorithm>
 #include <cmath>
 
@@ -88,6 +89,8 @@ TypeId SwitchNode::GetTypeId (void)
 
 SwitchNode::SwitchNode(){
 	m_oppStateful = true;
+	m_ssHasCur = m_ssCurDone = m_ssBusy = m_ssResetArmed = false;
+	m_ssTarget = MeasLink::NONE;
 	m_telemetryCounting = false;
 	m_telemetryNoIndex = 0;
 	m_telemetryOutOfRange = 0;
@@ -149,21 +152,7 @@ int SwitchNode::GetOutDev(Ptr<const Packet> p, CustomHeader &ch){
         // pick a random next hop
         idx = m_rand->GetInteger(0, nexthops.size() - 1);
     } else {
-        // pick one next hop based on hash
-        union {
-            uint8_t u8[4+4+2+2];
-            uint32_t u32[3];
-        } buf;
-        buf.u32[0] = ch.sip;
-        buf.u32[1] = ch.dip;
-        if (ch.l3Prot == 0x6)
-            buf.u32[2] = ch.tcp.sport | ((uint32_t)ch.tcp.dport << 16);
-        else if (ch.l3Prot == 0x11)
-            buf.u32[2] = ch.udp.sport | ((uint32_t)ch.udp.dport << 16);
-        else if (ch.l3Prot == 0xFC || ch.l3Prot == 0xFD)
-            buf.u32[2] = ch.ack.sport | ((uint32_t)ch.ack.dport << 16);
-
-        idx = EcmpHash(buf.u8, 12, m_ecmpSeed) % nexthops.size();
+        idx = EcmpHash5Tuple(ch, m_ecmpSeed) % nexthops.size();
     }
 	return nexthops[idx];
 }
@@ -265,6 +254,7 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 		p->PeekPacketTag(t);
 		uint32_t inDev = t.GetFlowId();
 
+		bool ssPrioritize = false;
 		if (isOppPkt){
 			if (ch.udp.seq & ActiveMeasurement::OPP_ACK_MARK){
 				am.OppCountSwitchPacket(true);
@@ -282,6 +272,11 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 					p->AddPacketTag(tag);
 				}
 			}
+		} else if (am.IsSs()){
+			if (ch.l3Prot == ActiveMeasurement::SS_ANNOUNCE_PROTO)
+				SsOnAnnounce(p, ch, inDev, idx);
+			else if (ch.l3Prot == 0x11 && !(ch.udp.seq & ActiveMeasurement::OPP_MARK))
+				ssPrioritize = SsOnData(p, ch, inDev, idx);
 		}
 
 		// Advance the SRH pointer to the next segment before forwarding, the
@@ -295,26 +290,29 @@ void SwitchNode::SendToDev(Ptr<Packet>p, CustomHeader &ch){
 
 		// determine the qIndex
 		uint32_t qIndex;
-		if (ch.l3Prot == 0xFF || ch.l3Prot == 0xFE || (m_ackHighPrio && (ch.l3Prot == 0xFD || ch.l3Prot == 0xFC))){  //QCN or PFC or NACK, go highest priority
+		if (ch.l3Prot == 0xFF || ch.l3Prot == 0xFE || ch.l3Prot == ActiveMeasurement::SS_ANNOUNCE_PROTO ||
+		    (m_ackHighPrio && (ch.l3Prot == 0xFD || ch.l3Prot == 0xFC))){
 			qIndex = 0;
 		} else {
 			qIndex = (ch.l3Prot == 0x06 ? 1 : ch.udp.pg); // if TCP, put to queue 1
 		}
-		// std::cout << "qIndex is: " << qIndex << std::endl;
+		const uint32_t inQ = qIndex;
+		if (ssPrioritize && qIndex != 0)
+			qIndex = am.cfg.ssPrioQueue;
 
 		// The frontend budgets one protected RDMA priority per ordinary-switch port.
-		NS_ABORT_MSG_IF(qIndex != 0 && qIndex != 3,
+		NS_ABORT_MSG_IF(inQ != 0 && inQ != 3,
 		                "Ordinary switches support only data priority 3 and control priority 0");
 
 		// admission control
-		if (qIndex != 0){ //not highest priority
-			if (m_mmu->CheckIngressAdmission(inDev, qIndex, p->GetSize()) && m_mmu->CheckEgressAdmission(idx, qIndex, p->GetSize())){			// Admission control
-				m_mmu->UpdateIngressAdmission(inDev, qIndex, p->GetSize());
+		if (inQ != 0){ //not highest priority
+			if (m_mmu->CheckIngressAdmission(inDev, inQ, p->GetSize()) && m_mmu->CheckEgressAdmission(idx, qIndex, p->GetSize())){
+				m_mmu->UpdateIngressAdmission(inDev, inQ, p->GetSize());
 				m_mmu->UpdateEgressAdmission(idx, qIndex, p->GetSize());
 			}else{
 				return; // Drop
 			}
-			CheckAndSendPfc(inDev, qIndex);
+			CheckAndSendPfc(inDev, inQ);
 		}
 		m_bytes[inDev][idx][qIndex] += p->GetSize();
 		m_devices[idx]->SwitchSend(qIndex, p, ch);
@@ -507,6 +505,160 @@ void SwitchNode::OppExpire(uint32_t token, uint32_t seq){
 	e.aggs.clear();
 }
 
+void SwitchNode::SsOnAnnounce(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int outDev){
+	SsAnnounceTag a;
+	if (!p->PeekPacketTag(a))
+		return;
+	ActiveMeasurement &am = ActiveMeasurement::Get();
+	const uint32_t srcHost = ActiveMeasurement::NodeIdOfIp(ch.sip);
+	const uint32_t dstHost = ActiveMeasurement::NodeIdOfIp(ch.dip);
+	if (PortPeer(inDev) == srcHost){
+		std::set<uint32_t> dl = am.LastSwitches(GetId(), dstHost);
+		if (!dl.empty() && !dl.count(GetId())){
+			SsPending f;
+			f.key = a.key;
+			f.dstLeaf = *dl.begin();
+			m_ssAvail.insert(f.dstLeaf);
+			m_ssPending[a.key] = f;
+			if (!m_ssResetArmed){
+				m_ssResetArmed = true;
+				Simulator::Schedule(MicroSeconds(am.cfg.ssResetUs), &SwitchNode::SsReset, this);
+			}
+			if (!m_ssBusy)
+				SsTrySelect();
+		}
+	}
+	if (outDev >= 0 && PortPeer(outDev) == dstHost){
+		am.SsAnnounceAtDstLeaf(GetId(), a);
+	}
+}
+
+bool SwitchNode::SsOnData(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int outDev){
+	ActiveMeasurement &am = ActiveMeasurement::Get();
+	bool prio = false;
+	SsFlowTag ft;
+	if (!p->PeekPacketTag(ft))
+		return false;
+	MeasFlowKey k;
+	k.sip = ch.sip;
+	k.dip = ch.dip;
+	k.sport = ch.udp.sport;
+	k.dport = ch.udp.dport;
+	k.flow = ft.flow;
+	if (PortPeer(inDev) == ActiveMeasurement::NodeIdOfIp(ch.sip)){
+		if (m_ssHasCur && k == m_ssCur.key){
+			if (outDev >= 0){
+				Ptr<QbbNetDevice> dev = DynamicCast<QbbNetDevice>(m_devices[outDev]);
+				if (dev && (dev->IsPaused(3) || dev->IsPaused(am.cfg.ssPrioQueue)))
+					am.SsDiscardFlow(m_ssCur.key, "pfc");
+			}
+			SsMarkTag m;
+			if (!p->PeekPacketTag(m)){
+				m.srcLeaf = GetId();
+				m.origPg = static_cast<uint8_t>(ch.udp.pg);
+				m.prioritized = am.cfg.ssPrioritize;
+				p->AddPacketTag(m);
+			}
+			prio = am.cfg.ssPrioritize;
+			if (ft.last && !m_ssCurDone){
+				m_ssCurDone = true;
+				m_ssCovered.insert(m_ssCur.dstLeaf);
+				am.SsEvent(GetId(), "INSTANCE_END", m_ssCur.key, m_ssCur.dstLeaf);
+				Simulator::Schedule(MicroSeconds(am.cfg.periodUs), &SwitchNode::SsAfterPeriod, this);
+			}
+		} else if (!m_ssPending.empty()){
+			auto it = m_ssPending.find(k);
+			if (it != m_ssPending.end())
+				m_ssPending.erase(it);
+		}
+	}
+	if (outDev >= 0 && PortPeer(outDev) == ActiveMeasurement::NodeIdOfIp(ch.dip)){
+		SsMarkTag m;
+		if (p->RemovePacketTag(m))
+			am.SsCount(GetId(), PortPeer(inDev), k, ft.last);
+	}
+	return prio;
+}
+
+void SwitchNode::SsTrySelect(){
+	ActiveMeasurement &am = ActiveMeasurement::Get();
+	if (m_ssBusy || !am.InWindow())
+		return;
+	if (m_ssTarget == MeasLink::NONE){
+		std::set<uint32_t> cand;
+		for (uint32_t d : m_ssAvail)
+			if (!m_ssCovered.count(d))
+				cand.insert(d);
+		if (cand.empty())
+			return;
+		m_ssTarget = *cand.begin();
+	}
+	auto pick = m_ssPending.end();
+	for (auto it = m_ssPending.begin(); it != m_ssPending.end(); ++it)
+		if (it->second.dstLeaf == m_ssTarget && (pick == m_ssPending.end() || it->first.flow < pick->first.flow))
+			pick = it;
+	if (pick != m_ssPending.end()){
+		auto it = pick;
+		m_ssCur = it->second;
+		m_ssPending.erase(it);
+		m_ssHasCur = true;
+		m_ssCurDone = false;
+		m_ssBusy = true;
+		m_ssTarget = MeasLink::NONE;
+		am.SsEvent(GetId(), "SELECT", m_ssCur.key, m_ssCur.dstLeaf);
+		return;
+	}
+}
+
+void SwitchNode::SsAfterPeriod(){
+	m_ssBusy = false;
+	SsTrySelect();
+}
+
+void SwitchNode::SsReset(){
+	m_ssAvail.clear();
+	m_ssCovered.clear();
+	m_ssTarget = MeasLink::NONE;
+	for (auto &kv : m_ssPending)
+		m_ssAvail.insert(kv.second.dstLeaf);
+	if (m_ssBusy && m_ssHasCur && !m_ssCurDone){
+		m_ssCurDone = true;
+		m_ssBusy = false;
+	}
+	ActiveMeasurement &am = ActiveMeasurement::Get();
+	m_ssResetArmed = !m_ssPending.empty() || m_ssBusy;
+	if (m_ssResetArmed)
+		Simulator::Schedule(MicroSeconds(am.cfg.ssResetUs), &SwitchNode::SsReset, this);
+	if (!m_ssBusy)
+		SsTrySelect();
+}
+
+// ECMP on the standard 5-tuple: source IP, destination IP, protocol, and the
+// L4 ports when the packet has them (zero otherwise). The simulator's ACK and
+// NACK (0xFC/0xFD) stand for RoCEv2 ACKs, which are UDP on the wire.
+uint32_t SwitchNode::EcmpHash5Tuple(const CustomHeader& ch, uint32_t seed) {
+	uint8_t key[13] = {};
+	uint8_t proto = ch.l3Prot;
+	uint16_t sport = 0, dport = 0;
+	if (ch.l3Prot == 0x6) {
+		sport = ch.tcp.sport;
+		dport = ch.tcp.dport;
+	} else if (ch.l3Prot == 0x11) {
+		sport = ch.udp.sport;
+		dport = ch.udp.dport;
+	} else if (ch.l3Prot == 0xFC || ch.l3Prot == 0xFD) {
+		proto = 0x11;
+		sport = ch.ack.sport;
+		dport = ch.ack.dport;
+	}
+	memcpy(key, &ch.sip, 4);
+	memcpy(key + 4, &ch.dip, 4);
+	key[8] = proto;
+	memcpy(key + 9, &sport, 2);
+	memcpy(key + 11, &dport, 2);
+	return EcmpHash(key, sizeof(key), seed);
+}
+
 uint32_t SwitchNode::EcmpHash(const uint8_t* key, size_t len, uint32_t seed) {
   uint32_t h = seed;
   if (len > 3) {
@@ -588,7 +740,13 @@ void SwitchNode::SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Pack
 	}
 	if (qIndex != 0){
 		uint32_t inDev = t.GetFlowId();
-		m_mmu->RemoveFromIngressAdmission(inDev, qIndex, p->GetSize());
+		uint32_t inQ = qIndex;
+		if (am.IsSs() && qIndex == am.cfg.ssPrioQueue){
+			SsMarkTag m;
+			if (p->PeekPacketTag(m))
+				inQ = m.origPg;
+		}
+		m_mmu->RemoveFromIngressAdmission(inDev, inQ, p->GetSize());
 		m_mmu->RemoveFromEgressAdmission(ifIndex, qIndex, p->GetSize());
 		m_bytes[inDev][ifIndex][qIndex] -= p->GetSize();
 		if (m_ecnEnabled){
@@ -604,7 +762,7 @@ void SwitchNode::SwitchNotifyDequeue(uint32_t ifIndex, uint32_t qIndex, Ptr<Pack
 			}
 		}
 		//CheckAndSendPfc(inDev, qIndex);
-		CheckAndSendResume(inDev, qIndex);
+		CheckAndSendResume(inDev, inQ);
 	}
 	if (1){
 		uint8_t* buf = p->GetBuffer();

@@ -15,6 +15,7 @@
 #include "ns3/udp-header.h"
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 
 namespace ns3
@@ -23,6 +24,9 @@ namespace ns3
 NS_LOG_COMPONENT_DEFINE("ActiveMeasurement");
 
 NS_OBJECT_ENSURE_REGISTERED(OppTag);
+NS_OBJECT_ENSURE_REGISTERED(SsMarkTag);
+NS_OBJECT_ENSURE_REGISTERED(SsAnnounceTag);
+NS_OBJECT_ENSURE_REGISTERED(SsFlowTag);
 
 static void
 WriteLink(TagBuffer& i, const MeasLink& l)
@@ -109,6 +113,110 @@ OppTag::Print(std::ostream& os) const
        << " tok=" << tokenId << " seq=" << tokenSeq;
 }
 
+TypeId
+SsMarkTag::GetTypeId(void)
+{
+    static TypeId tid = TypeId("ns3::SsMarkTag").SetParent<Tag>().AddConstructor<SsMarkTag>();
+    return tid;
+}
+
+TypeId
+SsMarkTag::GetInstanceTypeId(void) const
+{
+    return GetTypeId();
+}
+
+uint32_t
+SsMarkTag::GetSerializedSize(void) const
+{
+    return 6;
+}
+
+void
+SsMarkTag::Serialize(TagBuffer i) const
+{
+    i.WriteU32(srcLeaf);
+    i.WriteU8(origPg);
+    i.WriteU8(prioritized);
+}
+
+void
+SsMarkTag::Deserialize(TagBuffer i)
+{
+    srcLeaf = i.ReadU32();
+    origPg = i.ReadU8();
+    prioritized = i.ReadU8();
+}
+
+void
+SsMarkTag::Print(std::ostream& os) const
+{
+    os << "SS-MARK leaf=" << srcLeaf;
+}
+
+TypeId
+SsAnnounceTag::GetTypeId(void)
+{
+    static TypeId tid =
+        TypeId("ns3::SsAnnounceTag").SetParent<Tag>().AddConstructor<SsAnnounceTag>();
+    return tid;
+}
+
+TypeId
+SsAnnounceTag::GetInstanceTypeId(void) const
+{
+    return GetTypeId();
+}
+
+uint32_t
+SsAnnounceTag::GetSerializedSize(void) const
+{
+    return 4 + 4 + 2 + 2 + 8 + 8 + 4;
+}
+
+void
+SsAnnounceTag::Serialize(TagBuffer i) const
+{
+    i.WriteU32(key.sip);
+    i.WriteU32(key.dip);
+    i.WriteU16(key.sport);
+    i.WriteU16(key.dport);
+    i.WriteU64(key.flow);
+    i.WriteU64(nPkts);
+    i.WriteU32(srcLeaf);
+}
+
+void
+SsAnnounceTag::Deserialize(TagBuffer i)
+{
+    key.sip = i.ReadU32();
+    key.dip = i.ReadU32();
+    key.sport = i.ReadU16();
+    key.dport = i.ReadU16();
+    key.flow = i.ReadU64();
+    nPkts = i.ReadU64();
+    srcLeaf = i.ReadU32();
+}
+
+void
+SsAnnounceTag::Print(std::ostream& os) const
+{
+    os << "SS-ANNOUNCE packets=" << nPkts;
+}
+
+TypeId
+SsFlowTag::GetTypeId(void)
+{
+    static TypeId tid = TypeId("ns3::SsFlowTag").SetParent<Tag>().AddConstructor<SsFlowTag>();
+    return tid;
+}
+
+TypeId
+SsFlowTag::GetInstanceTypeId(void) const
+{
+    return GetTypeId();
+}
+
 static Ptr<RdmaHw>
 RdmaOf(uint32_t node)
 {
@@ -136,6 +244,8 @@ FlowStr(const MeasFlowKey& k)
     std::ostringstream os;
     os << ActiveMeasurement::NodeIdOfIp(k.sip) << "," << ActiveMeasurement::NodeIdOfIp(k.dip) << ","
        << k.sport << "," << k.dport;
+    if (k.flow)
+        os << "/f" << k.flow;
     return os.str();
 }
 
@@ -144,6 +254,13 @@ ActiveMeasurement::Get()
 {
     static ActiveMeasurement inst;
     return inst;
+}
+
+bool
+ActiveMeasurement::InWindow() const
+{
+    const uint64_t us = Simulator::Now().GetMicroSeconds();
+    return us >= cfg.startUs && us <= cfg.endUs;
 }
 
 Ptr<Packet>
@@ -191,10 +308,23 @@ ActiveMeasurement::BuildUdpPacket(uint32_t sip,
     return p;
 }
 
+std::set<uint32_t>
+ActiveMeasurement::LastSwitches(uint32_t firstHop, uint32_t dst)
+{
+    std::lock_guard<std::mutex> g(m_mutex);
+    std::set<uint32_t> out;
+    if (!topo)
+        return out;
+    for (const auto& p : topo->Paths(firstHop, dst))
+        if (p.size() >= 2)
+            out.insert(p[p.size() - 2]);
+    return out;
+}
+
 void
 ActiveMeasurement::Setup(const std::string& outFile, const std::string& reportFile)
 {
-    if (!IsOpp())
+    if (cfg.type == MeasType::NONE)
         return;
     NS_ABORT_MSG_IF(!topo, "ActiveMeasurement: no topology services registered");
     m_out = fopen(outFile.c_str(), "w");
@@ -202,56 +332,73 @@ ActiveMeasurement::Setup(const std::string& outFile, const std::string& reportFi
     NS_ABORT_MSG_IF(!m_out || !m_rep, "ActiveMeasurement: cannot open output files");
 
     fprintf(m_rep, "time_ns,detector,event,a,b,detail\n");
-    fprintf(m_out,
-            "type,time_ns,round,src,dst,sport,dport,token,seq,paths,acked_paths,rtt_ns,"
-            "max_qdelay_ns,cong_from,cong_to,faulty_from,faulty_to,faulty_next,loop,status\n");
-    std::set<uint32_t> filterSrcs;
-    for (const auto& pair : cfg.oppPairs)
+    if (IsOpp())
     {
-        NS_ABORT_MSG_IF(pair.first >= NodeList::GetNNodes() || TypeOf(pair.first) != 0,
-                        "ActiveMeasurement: OPP_PAIRS src " << pair.first << " is not a valid host");
-        NS_ABORT_MSG_IF(pair.second >= NodeList::GetNNodes() || TypeOf(pair.second) != 0,
-                        "ActiveMeasurement: OPP_PAIRS dst " << pair.second << " is not a valid host");
-        NS_ABORT_MSG_IF(pair.first == pair.second,
-                        "ActiveMeasurement: OPP_PAIRS src and dst must differ (" << pair.first << ")");
-        filterSrcs.insert(pair.first);
-    }
-    for (uint32_t i = 0; i < NodeList::GetNNodes(); i++)
-    {
-        Ptr<Node> node = NodeList::GetNode(i);
-        if (node->GetNodeType() != 0)
-            continue;
-        if (!filterSrcs.empty() && !filterSrcs.count(i))
-            continue;
-        Ptr<RdmaHw> hw = RdmaOf(i);
-        if (!hw)
-            continue;
-        for (uint32_t nic = 0; nic < hw->m_nic.size(); nic++)
+        fprintf(m_out,
+                "type,time_ns,round,src,dst,sport,dport,token,seq,paths,acked_paths,rtt_ns,"
+                "max_qdelay_ns,cong_from,cong_to,faulty_from,faulty_to,faulty_next,loop,status\n");
+        std::set<uint32_t> filterSrcs;
+        for (const auto& pair : cfg.oppPairs)
         {
-            uint32_t peer = hw->GetPeerNodeIdOfNic(nic);
-            if (peer == UINT32_MAX || TypeOf(peer) != 1)
-                continue;
-            OppRack& r = m_racks[peer];
-            r.tor = peer;
-            if (std::find(r.hosts.begin(), r.hosts.end(), i) == r.hosts.end())
-                r.hosts.push_back(i);
+            NS_ABORT_MSG_IF(pair.first >= NodeList::GetNNodes() || TypeOf(pair.first) != 0,
+                            "ActiveMeasurement: OPP_PAIRS src " << pair.first
+                                                                << " is not a valid host");
+            NS_ABORT_MSG_IF(pair.second >= NodeList::GetNNodes() || TypeOf(pair.second) != 0,
+                            "ActiveMeasurement: OPP_PAIRS dst " << pair.second
+                                                                << " is not a valid host");
+            NS_ABORT_MSG_IF(pair.first == pair.second,
+                            "ActiveMeasurement: OPP_PAIRS src and dst must differ ("
+                                << pair.first << ")");
+            filterSrcs.insert(pair.first);
         }
+        for (uint32_t i = 0; i < NodeList::GetNNodes(); i++)
+        {
+            Ptr<Node> node = NodeList::GetNode(i);
+            if (node->GetNodeType() != 0)
+                continue;
+            if (!filterSrcs.empty() && !filterSrcs.count(i))
+                continue;
+            Ptr<RdmaHw> hw = RdmaOf(i);
+            if (!hw)
+                continue;
+            for (uint32_t nic = 0; nic < hw->m_nic.size(); nic++)
+            {
+                uint32_t peer = hw->GetPeerNodeIdOfNic(nic);
+                if (peer == UINT32_MAX || TypeOf(peer) != 1)
+                    continue;
+                OppRack& r = m_racks[peer];
+                r.tor = peer;
+                if (std::find(r.hosts.begin(), r.hosts.end(), i) == r.hosts.end())
+                    r.hosts.push_back(i);
+            }
+        }
+        for (auto& e : m_racks)
+            Simulator::ScheduleWithContext(e.first,
+                                           MicroSeconds(cfg.startUs),
+                                           &ActiveMeasurement::OppStartRound,
+                                           this,
+                                           e.first);
+        const uint32_t probeBytes =
+            BuildUdpPacket(0, 0, 0, 0, 0, OPP_MARK, {}, cfg.oppProbeSize)->GetSize();
+        std::cout << "active measurement: OPP over SRv6 on " << m_racks.size()
+                  << " racks, period " << cfg.periodUs << " us after each round, start "
+                  << cfg.startUs << " us; probe/ACK " << probeBytes << " B + "
+                  << SrHeader::GetStaticSize() << " B SRv6 segment list";
+        if (!cfg.oppPairs.empty())
+            std::cout << "; filtered to " << cfg.oppPairs.size() << " (src,dst) pair(s)";
+        std::cout << std::endl;
     }
-    for (auto& e : m_racks)
-        Simulator::ScheduleWithContext(e.first,
-                                       MicroSeconds(cfg.startUs),
-                                       &ActiveMeasurement::OppStartRound,
-                                       this,
-                                       e.first);
-    const uint32_t probeBytes =
-        BuildUdpPacket(0, 0, 0, 0, 0, OPP_MARK, {}, cfg.oppProbeSize)->GetSize();
-    std::cout << "active measurement: OPP over SRv6 on " << m_racks.size()
-              << " racks, period " << cfg.periodUs << " us after each round, start "
-              << cfg.startUs << " us; probe/ACK " << probeBytes << " B + "
-              << SrHeader::GetStaticSize() << " B SRv6 segment list";
-    if (!cfg.oppPairs.empty())
-        std::cout << "; filtered to " << cfg.oppPairs.size() << " (src,dst) pair(s)";
-    std::cout << std::endl;
+    else if (IsSs())
+    {
+        fprintf(m_out,
+                "type,time_ns,src_leaf,upstream,dst_leaf,flows,packets,expected,threshold,z,"
+                "verdict,detail\n");
+        std::cout << "active measurement: SpraySense over SRv6"
+                  << (cfg.ssEqualSplit ? " (EQUAL_SPLIT zero-variance)" : "")
+                  << ", s=" << cfg.ssSensitivity << " Pmin=" << cfg.ssMinPkts
+                  << " prioritize=" << cfg.ssPrioritize << " (queue " << cfg.ssPrioQueue
+                  << "), period " << cfg.periodUs << " us after each measured flow" << std::endl;
+    }
     fflush(m_out);
     fflush(m_rep);
 }
@@ -267,43 +414,59 @@ ActiveMeasurement::OppReportCacheSize(uint32_t sw, uint32_t entries)
 void
 ActiveMeasurement::Finish()
 {
-    if (!IsOpp() || !m_out)
+    if (cfg.type == MeasType::NONE || !m_out)
         return;
     std::lock_guard<std::mutex> g(m_mutex);
-    uint32_t maxE = 0;
-    uint64_t sumE = 0;
-    for (auto& e : m_oppCachePeak)
-    {
-        maxE = std::max(maxE, e.second);
-        sumE += e.second;
-    }
-    uint64_t rounds = 0;
-    for (auto& r : m_racks)
-        rounds += r.second.round;
     std::ostringstream os;
-    os << "OPP summary: rounds=" << rounds << " tasks=" << m_oppTasksDone
-       << " probes_injected=" << m_oppProbes << " host_acks=" << m_oppAcksHost
-       << " probe_switch_hops=" << m_oppSwitchProbes.load(std::memory_order_relaxed)
-       << " ack_switch_hops=" << m_oppSwitchAcks.load(std::memory_order_relaxed)
-       << " op_cache_entries_max=" << maxE << " op_cache_switches=" << m_oppCachePeak.size()
-       << " op_cache_entries_avg="
-       << (m_oppCachePeak.empty() ? 0.0 : double(sumE) / m_oppCachePeak.size());
+    if (IsOpp())
+    {
+        uint32_t maxE = 0;
+        uint64_t sumE = 0;
+        for (auto& e : m_oppCachePeak)
+        {
+            maxE = std::max(maxE, e.second);
+            sumE += e.second;
+        }
+        uint64_t rounds = 0;
+        for (auto& r : m_racks)
+            rounds += r.second.round;
+        os << "OPP summary: rounds=" << rounds << " tasks=" << m_oppTasksDone
+           << " probes_injected=" << m_oppProbes << " host_acks=" << m_oppAcksHost
+           << " probe_switch_hops=" << m_oppSwitchProbes.load(std::memory_order_relaxed)
+           << " ack_switch_hops=" << m_oppSwitchAcks.load(std::memory_order_relaxed)
+           << " op_cache_entries_max=" << maxE << " op_cache_switches=" << m_oppCachePeak.size()
+           << " op_cache_entries_avg="
+           << (m_oppCachePeak.empty() ? 0.0 : double(sumE) / m_oppCachePeak.size());
+    }
+    else if (IsSs())
+    {
+        os << "SpraySense summary: announcements_sent=" << m_ssAnnounceSent
+           << " announcements_at_dst_leaf=" << m_ssAnnounces << " measured_flows=" << m_ssMeasured
+           << " tests=" << m_ssTests << " failed_tests=" << m_ssFails
+           << " localized_links=" << m_ssLocalized.size();
+    }
     std::cout << "active measurement: " << os.str() << std::endl;
-    fprintf(m_rep, "%lu,OPP,SUMMARY,-,-,%s\n", m_lastNs, os.str().c_str());
+    fprintf(m_rep, "%lu,%s,SUMMARY,-,-,%s\n", m_lastNs, IsOpp() ? "OPP" : "SPRAYSENSE",
+            os.str().c_str());
     fclose(m_out);
     fclose(m_rep);
     m_out = m_rep = nullptr;
-    for (const auto& pair : cfg.oppPairs)
+    if (IsOpp())
     {
-        NS_ABORT_MSG_IF(!m_oppPairsSeen.count(pair),
-                        "ActiveMeasurement: OPP_PAIRS (" << pair.first << ", " << pair.second
-                                                         << ") has no matching QP");
+        for (const auto& pair : cfg.oppPairs)
+        {
+            NS_ABORT_MSG_IF(!m_oppPairsSeen.count(pair),
+                            "ActiveMeasurement: OPP_PAIRS (" << pair.first << ", " << pair.second
+                                                             << ") has no matching QP");
+        }
     }
 }
 
 bool
 ActiveMeasurement::HostReceive(RdmaHw* hw, Ptr<Packet> p, CustomHeader& ch)
 {
+    if (ch.l3Prot == SS_ANNOUNCE_PROTO)
+        return true;
     if (ch.l3Prot != 0x11 || !(ch.udp.seq & OPP_MARK))
         return false;
     OppTag t;
@@ -357,6 +520,66 @@ ActiveMeasurement::OppReplyAck(uint32_t host, Ptr<Packet> ack, uint32_t peer)
     if (nic == UINT32_MAX)
         return;
     hw->SendMeasPacket(ack, nic, cfg.ackPg);
+}
+
+void
+ActiveMeasurement::HostFlowAnnounce(RdmaHw* hw, Ptr<RdmaQueuePair> qp, uint64_t flow, uint64_t pkts)
+{
+    if (!IsSs() || !InWindow())
+        return;
+    uint32_t nic;
+    try
+    {
+        nic = hw->GetNicIdxOfQp(qp);
+    }
+    catch (...)
+    {
+        return;
+    }
+    const uint32_t peer = hw->GetPeerNodeIdOfNic(nic);
+    if (peer == UINT32_MAX || TypeOf(peer) != 1)
+        return;
+    SsAnnounceTag a;
+    a.key.sip = qp->sip.Get();
+    a.key.dip = qp->dip.Get();
+    a.key.sport = qp->sport;
+    a.key.dport = qp->dport;
+    a.key.flow = flow;
+    a.nPkts = std::max<uint64_t>(pkts, 1);
+    a.srcLeaf = peer;
+    Ptr<Packet> p = Create<Packet>(cfg.ssAnnounceSize);
+    uint8_t proto = SS_ANNOUNCE_PROTO;
+    if (hw->m_sourceRouting && !hw->m_sourceRouteCb.IsNull())
+    {
+        const std::vector<uint16_t> segs =
+            hw->m_sourceRouteCb(NodeIdOfIp(qp->sip.Get()), NodeIdOfIp(qp->dip.Get()), peer,
+                                (uint64_t(SS_ANNOUNCE_PROTO) << 32) | (uint64_t(qp->sport) << 16) |
+                                    qp->dport);
+        if (segs.size() >= 2)
+        {
+            SrHeader srh;
+            srh.SetNextHeader(SS_ANNOUNCE_PROTO);
+            srh.SetPtr(1);
+            srh.SetSegments(segs);
+            p->AddHeader(srh);
+            proto = SrHeader::PROTO_NUMBER;
+        }
+    }
+    Ipv4Header ip;
+    ip.SetSource(qp->sip);
+    ip.SetDestination(qp->dip);
+    ip.SetProtocol(proto);
+    ip.SetPayloadSize(p->GetSize());
+    ip.SetTtl(64);
+    ip.SetIdentification(0);
+    p->AddHeader(ip);
+    PppHeader ppp;
+    ppp.SetProtocol(0x0021);
+    p->AddHeader(ppp);
+    p->AddPacketTag(a);
+    hw->SendMeasPacket(p, nic, 0);
+    std::lock_guard<std::mutex> g(m_mutex);
+    m_ssAnnounceSent++;
 }
 
 uint32_t
@@ -771,6 +994,193 @@ ActiveMeasurement::WakeDormantRacks()
                                            tor);
     m_dormantRacks.clear();
     m_dormant.store(false, std::memory_order_seq_cst);
+}
+
+void
+ActiveMeasurement::SsEvent(uint32_t leaf, const char* what, const MeasFlowKey& k, uint32_t dstLeaf)
+{
+    std::lock_guard<std::mutex> g(m_mutex);
+    const uint64_t now = Simulator::Now().GetNanoSeconds();
+    fprintf(m_rep, "%lu,SPRAYSENSE,%s,%u,%u,flow=%s\n", now, what, leaf, dstLeaf, FlowStr(k).c_str());
+    fflush(m_rep);
+    m_lastNs = now;
+}
+
+void
+ActiveMeasurement::SsAnnounceAtDstLeaf(uint32_t dstLeaf, const SsAnnounceTag& a)
+{
+    std::lock_guard<std::mutex> g(m_mutex);
+    SsRecord r;
+    r.a = a;
+    r.dstHost = NodeIdOfIp(a.key.dip);
+    r.nPkts = a.nPkts;
+    r.prob = topo->SprayDistribution(a.srcLeaf, r.dstHost);
+    r.announced = Simulator::Now();
+    if (r.prob.empty())
+        return;
+    m_ssAnnounces++;
+    m_ssRec[a.key] = r;
+}
+
+void
+ActiveMeasurement::SsDiscardFlow(const MeasFlowKey& k, const char* reason)
+{
+    std::lock_guard<std::mutex> g(m_mutex);
+    auto it = m_ssRec.find(k);
+    if (it != m_ssRec.end() && !it->second.done)
+    {
+        it->second.discarded = true;
+        const uint64_t now = Simulator::Now().GetNanoSeconds();
+        fprintf(m_out, "SS_FLOW,%lu,%u,-,-,1,%lu,-,-,-,DISCARDED,reason=%s flow=%s\n", now,
+                it->second.a.srcLeaf, it->second.total, reason, FlowStr(k).c_str());
+        fflush(m_out);
+        m_lastNs = now;
+    }
+}
+
+void
+ActiveMeasurement::SsCount(uint32_t dstLeaf, uint32_t upstream, const MeasFlowKey& k, bool last)
+{
+    std::lock_guard<std::mutex> g(m_mutex);
+    auto it = m_ssRec.find(k);
+    if (it == m_ssRec.end() || it->second.done || it->second.discarded)
+        return;
+    SsRecord& r = it->second;
+    r.cnt[{upstream, dstLeaf}]++;
+    r.counted = true;
+    r.total++;
+    if (last)
+        SsFinalize(r);
+}
+
+std::set<MeasLink>
+ActiveMeasurement::SsLinksVia(uint32_t srcLeaf, uint32_t up, uint32_t dstLeaf, uint32_t dstHost)
+{
+    std::set<MeasLink> out;
+    for (const auto& p : topo->Paths(srcLeaf, dstHost))
+    {
+        for (size_t i = 0; i + 1 < p.size(); i++)
+        {
+            if (p[i] == up && p[i + 1] == dstLeaf)
+            {
+                for (size_t j = 0; j <= i; j++)
+                    out.insert(MeasLink(p[j], p[j + 1]));
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+void
+ActiveMeasurement::SsFinalize(SsRecord& r)
+{
+    r.done = true;
+    m_ssMeasured++;
+    const uint64_t now = Simulator::Now().GetNanoSeconds();
+    m_lastNs = now;
+    const uint64_t total = r.total;
+    const double nEff = double(r.nPkts);
+    std::ostringstream detail;
+    detail << "announced=" << r.nPkts << " counted=" << total << " ";
+    for (auto& e : r.prob)
+        detail << e.first.first << ">" << e.first.second << ":" << r.cnt[e.first] << "/"
+               << nEff * e.second << ";";
+    fprintf(m_out, "SS_FLOW,%lu,%u,-,-,1,%lu,-,-,-,MEASURED,flow=%s %s\n", now, r.a.srcLeaf, total,
+            FlowStr(r.a.key).c_str(), detail.str().c_str());
+
+    for (auto& e : r.prob)
+    {
+        if (e.second <= 0)
+            continue;
+        const uint32_t up = e.first.first, leaf = e.first.second;
+        SsAcc& acc = m_ssAcc[std::make_tuple(r.a.srcLeaf, up, leaf)];
+        acc.lambda += nEff * e.second;
+        acc.count += r.cnt[e.first];
+        acc.flows++;
+        if (acc.lambda < cfg.ssMinPkts)
+            continue;
+        double thr, z;
+        if (cfg.ssEqualSplit)
+        {
+            // Equal-split SRv6 has zero spraying variance; allow <=1 pkt/flow integer
+            // rounding plus ssSensitivity packets for last-packet reordering.
+            thr = acc.lambda - double(acc.flows) - cfg.ssSensitivity;
+            z = double(acc.count) - acc.lambda;
+        }
+        else
+        {
+            const double sd = std::sqrt(acc.lambda);
+            thr = acc.lambda - cfg.ssSensitivity * sd;
+            z = (double(acc.count) - acc.lambda) / sd;
+        }
+        const bool fail = double(acc.count) < thr;
+        m_ssTests++;
+        fprintf(m_out, "SS_TEST,%lu,%u,%u,%u,%u,%lu,%.1f,%.1f,%.3f,%s,-\n", now, r.a.srcLeaf, up, leaf,
+                acc.flows, acc.count, acc.lambda, thr, z, fail ? "FAIL" : "PASS");
+        SsReport rep;
+        rep.t = Simulator::Now();
+        rep.srcLeaf = r.a.srcLeaf;
+        rep.dstLeaf = leaf;
+        rep.links = SsLinksVia(r.a.srcLeaf, up, leaf, r.dstHost);
+        if (fail)
+        {
+            m_ssFails++;
+            fprintf(m_rep, "%lu,SPRAYSENSE,PATH_FAILURE,%u,%u,via=%u packets=%lu expected=%.1f\n", now,
+                    r.a.srcLeaf, leaf, up, acc.count, acc.lambda);
+            SsLocalize(rep);
+        }
+        else
+        {
+            for (const auto& l : rep.links)
+                m_ssLastPass[l] = rep.t;
+        }
+        acc = SsAcc();
+    }
+    fflush(m_out);
+    fflush(m_rep);
+}
+
+void
+ActiveMeasurement::SsLocalize(const SsReport& rep)
+{
+    for (const auto& l : rep.links)
+    {
+        auto& v = m_ssReports[l];
+        v.push_back(rep);
+        if (v.size() > 64)
+            v.erase(v.begin());
+    }
+    for (const auto& l : rep.links)
+    {
+        auto lp = m_ssLastPass.find(l);
+        std::vector<const SsReport*> fresh;
+        std::set<std::pair<uint32_t, uint32_t>> pairs;
+        for (const auto& r : m_ssReports[l])
+        {
+            if (lp != m_ssLastPass.end() && r.t <= lp->second)
+                continue;
+            fresh.push_back(&r);
+            pairs.insert({r.srcLeaf, r.dstLeaf});
+        }
+        if (pairs.size() < cfg.ssMinReports)
+            continue;
+        std::set<MeasLink> inter = fresh[0]->links;
+        for (size_t k = 1; k < fresh.size(); k++)
+        {
+            std::set<MeasLink> tmp;
+            std::set_intersection(inter.begin(), inter.end(), fresh[k]->links.begin(),
+                                  fresh[k]->links.end(), std::inserter(tmp, tmp.begin()));
+            inter.swap(tmp);
+        }
+        if (inter.size() == 1 && *inter.begin() == l)
+        {
+            if (m_ssLocalized.insert(l).second)
+                fprintf(m_rep, "%lu,SPRAYSENSE,LINK_LOCALIZED,%u,%u,reports=%zu leaf_pairs=%zu\n",
+                        Simulator::Now().GetNanoSeconds(), l.from, l.to, fresh.size(),
+                        pairs.size());
+        }
+    }
 }
 
 }

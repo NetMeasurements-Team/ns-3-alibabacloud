@@ -75,7 +75,13 @@ class RdmaClient : public Application
     /**
      * \brief push a message to be sent on the associated qp
      */
-    void PushMessageToQp(uint64_t size, uint64_t flow_id, uint64_t tag);
+    void PushMessageToQp(uint64_t size,
+                         uint64_t flow_id,
+                         uint64_t tag,
+                         uint64_t measFlow = 0,
+                         uint64_t measFlowPkts = 0,
+                         bool measFirst = false,
+                         bool measLast = false);
     /**
      * \brief terminate the associated qp
      */

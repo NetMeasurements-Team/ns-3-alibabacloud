@@ -136,6 +136,8 @@ class RdmaQueuePair : public Object
         uint64_t m_startSeq;
         uint64_t m_flow_id;
         uint64_t m_tag;
+        uint64_t m_measFlow = 0;
+        bool m_measLast = false;
         /** prevents triggering SendComplete callback multiple times in case of retransmissions */
         bool m_sent = false;
         Callback<void> m_notifyAppFinish;

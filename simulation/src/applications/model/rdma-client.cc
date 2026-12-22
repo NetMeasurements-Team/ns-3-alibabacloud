@@ -229,16 +229,28 @@ RdmaClient::StopApplication()
 }
 
 void
-RdmaClient::PushMessageToQp(uint64_t size, uint64_t flow_id, uint64_t tag)
+RdmaClient::PushMessageToQp(uint64_t size,
+                            uint64_t flow_id,
+                            uint64_t tag,
+                            uint64_t measFlow,
+                            uint64_t measFlowPkts,
+                            bool measFirst,
+                            bool measLast)
 {
     m_qp->PushMessage(size,
                       flow_id,
                       tag,
                       MakeCallback(&RdmaClient::Finish, this),
                       MakeCallback(&RdmaClient::Sent, this));
+    m_qp->m_messages.back().m_measFlow = measFlow;
+    m_qp->m_messages.back().m_measLast = measLast;
     m_rxQp->PushMessage(size, flow_id, tag);
 
     Ptr<RdmaDriver> rdma = GetNode()->GetObject<RdmaDriver>();
+    if (measFlow != 0 && measFirst)
+    {
+        rdma->m_rdma->NotifyFlowAnnounce(m_qp, measFlow, measFlowPkts);
+    }
     Ptr<QbbNetDevice> nic = rdma->m_rdma->GetNicOfQp(m_qp);
     nic->TriggerTransmit();
 }

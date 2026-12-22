@@ -84,6 +84,12 @@ protected:
 	std::unordered_set<uint32_t> m_oppLoopAcl;
 	std::vector<uint32_t> m_portPeer;
 
+	struct SsPending { MeasFlowKey key; uint32_t dstLeaf = 0; };
+	std::set<uint32_t> m_ssAvail, m_ssCovered;
+	std::unordered_map<MeasFlowKey, SsPending, MeasFlowKeyHash> m_ssPending;
+	SsPending m_ssCur;
+	bool m_ssHasCur, m_ssCurDone, m_ssBusy, m_ssResetArmed;
+	uint32_t m_ssTarget;
 
 	uint32_t PortPeer(uint32_t port);
 public:
@@ -97,12 +103,18 @@ protected:
 	void OppEmitAck(uint32_t token, const std::vector<uint16_t> &key, OppAgg &a, OppEntry &e);
 	void OppExpire(uint32_t token, uint32_t seq);
 	void ForwardGenerated(Ptr<Packet> p);
+	void SsOnAnnounce(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int outDev);
+	bool SsOnData(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int outDev);
+	void SsTrySelect();
+	void SsAfterPeriod();
+	void SsReset();
 
 private:
 	int GetOutDev(Ptr<const Packet>, CustomHeader &ch);
 	void SendToDev(Ptr<Packet>p, CustomHeader &ch);
 	void CountTelemetry(CustomHeader &ch);
 	static uint32_t EcmpHash(const uint8_t* key, size_t len, uint32_t seed);
+	static uint32_t EcmpHash5Tuple(const CustomHeader& ch, uint32_t seed);
 	void CheckAndSendPfc(uint32_t inDev, uint32_t qIndex);
 	void CheckAndSendResume(uint32_t inDev, uint32_t qIndex);
 public:
