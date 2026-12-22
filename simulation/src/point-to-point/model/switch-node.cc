@@ -451,17 +451,6 @@ void SwitchNode::OppOnAck(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev){
 	a.loop = a.loop || tag.loop;
 	if (a.covered >= a.expect){
 		OppEmitAck(tag.tokenId, key, a, e);
-		bool allSent = true;
-		for (const auto &kv : e.aggs){
-			if (!kv.second.sent){
-				allSent = false;
-				break;
-			}
-		}
-		if (allSent){
-			Simulator::Cancel(e.exp);
-			e.aggs.clear();
-		}
 	}
 }
 
