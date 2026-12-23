@@ -563,6 +563,7 @@ bool SwitchNode::SsOnData(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int o
 			if (ft.last && !m_ssCurDone){
 				m_ssCurDone = true;
 				m_ssCovered.insert(m_ssCur.dstLeaf);
+				am.SsSelect(GetId(), 0);
 				am.SsEvent(GetId(), "INSTANCE_END", m_ssCur.key, m_ssCur.dstLeaf);
 				Simulator::Schedule(MicroSeconds(am.cfg.periodUs), &SwitchNode::SsAfterPeriod, this);
 			}
@@ -605,6 +606,7 @@ void SwitchNode::SsTrySelect(){
 		m_ssCurDone = false;
 		m_ssBusy = true;
 		m_ssTarget = MeasLink::NONE;
+		am.SsSelect(GetId(), m_ssCur.key.flow);
 		am.SsEvent(GetId(), "SELECT", m_ssCur.key, m_ssCur.dstLeaf);
 		return;
 	}
@@ -616,6 +618,7 @@ void SwitchNode::SsAfterPeriod(){
 }
 
 void SwitchNode::SsReset(){
+	ActiveMeasurement &am = ActiveMeasurement::Get();
 	m_ssAvail.clear();
 	m_ssCovered.clear();
 	m_ssTarget = MeasLink::NONE;
@@ -624,8 +627,8 @@ void SwitchNode::SsReset(){
 	if (m_ssBusy && m_ssHasCur && !m_ssCurDone){
 		m_ssCurDone = true;
 		m_ssBusy = false;
+		am.SsSelect(GetId(), 0);
 	}
-	ActiveMeasurement &am = ActiveMeasurement::Get();
 	m_ssResetArmed = !m_ssPending.empty() || m_ssBusy;
 	if (m_ssResetArmed)
 		Simulator::Schedule(MicroSeconds(am.cfg.ssResetUs), &SwitchNode::SsReset, this);

@@ -661,7 +661,8 @@ RdmaHw::ReceiveUdp(Ptr<Packet> p, CustomHeader& ch)
             std::vector<uint16_t> path =
                 m_sourceRouteCb(IpToNodeId(ch.dip), IpToNodeId(ch.sip),
                                 GetPeerNodeIdOfNic(GetNicIdxOfRxQp(rxQp)),
-                                (uint64_t(l4Proto) << 32) | (uint64_t(ch.udp.dport) << 16) | ch.udp.sport);
+                                (uint64_t(l4Proto) << 32) | (uint64_t(ch.udp.dport) << 16) | ch.udp.sport,
+                                false);
             if (!path.empty())
             {
                 // sip/dip/sport/dport reversed relative to the original data
@@ -1404,10 +1405,12 @@ Ptr<Packet> RdmaHw::GenDataPacket(Ptr<RdmaQueuePair> qp, uint32_t pkt_size, bool
         // Hand the path builder the switch this packet will ACTUALLY land on --
         // the far end of the NIC GetNicIdxOfQp picks -- so path[0] is true rather
         // than sampled. On a dual-ToR topology the two differ about half the time.
+        const uint32_t firstHop = GetPeerNodeIdOfNic(GetNicIdxOfQp(qp));
+        const bool prio = !qp->m_messages.empty() &&
+                          ActiveMeasurement::Get().SsPrioritized(firstHop, qp->m_messages.front().m_measFlow);
         std::vector<uint16_t> path =
-            m_sourceRouteCb(IpToNodeId(qp->sip.Get()), IpToNodeId(qp->dip.Get()),
-                            GetPeerNodeIdOfNic(GetNicIdxOfQp(qp)),
-                            (uint64_t(l4Proto) << 32) | (uint64_t(qp->sport) << 16) | qp->dport);
+            m_sourceRouteCb(IpToNodeId(qp->sip.Get()), IpToNodeId(qp->dip.Get()), firstHop,
+                            (uint64_t(l4Proto) << 32) | (uint64_t(qp->sport) << 16) | qp->dport, prio);
         if (!path.empty())
         {
             // Record against the real protocol (0x11) before it's possibly

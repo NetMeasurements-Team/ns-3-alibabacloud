@@ -394,7 +394,6 @@ ActiveMeasurement::Setup(const std::string& outFile, const std::string& reportFi
                 "type,time_ns,src_leaf,upstream,dst_leaf,flows,packets,expected,threshold,z,"
                 "verdict,detail\n");
         std::cout << "active measurement: SpraySense over SRv6"
-                  << (cfg.ssEqualSplit ? " (EQUAL_SPLIT zero-variance)" : "")
                   << ", s=" << cfg.ssSensitivity << " Pmin=" << cfg.ssMinPkts
                   << " prioritize=" << cfg.ssPrioritize << " (queue " << cfg.ssPrioQueue
                   << "), period " << cfg.periodUs << " us after each measured flow" << std::endl;
@@ -554,7 +553,8 @@ ActiveMeasurement::HostFlowAnnounce(RdmaHw* hw, Ptr<RdmaQueuePair> qp, uint64_t 
         const std::vector<uint16_t> segs =
             hw->m_sourceRouteCb(NodeIdOfIp(qp->sip.Get()), NodeIdOfIp(qp->dip.Get()), peer,
                                 (uint64_t(SS_ANNOUNCE_PROTO) << 32) | (uint64_t(qp->sport) << 16) |
-                                    qp->dport);
+                                    qp->dport,
+                                false);
         if (segs.size() >= 2)
         {
             SrHeader srh;
@@ -997,6 +997,26 @@ ActiveMeasurement::WakeDormantRacks()
 }
 
 void
+ActiveMeasurement::SsSelect(uint32_t leaf, uint64_t flow)
+{
+    std::lock_guard<std::mutex> g(m_mutex);
+    if (flow == 0)
+        m_ssSelected.erase(leaf);
+    else
+        m_ssSelected[leaf] = flow;
+}
+
+bool
+ActiveMeasurement::SsPrioritized(uint32_t leaf, uint64_t flow)
+{
+    if (!IsSs() || !cfg.ssPrioritize || flow == 0)
+        return false;
+    std::lock_guard<std::mutex> g(m_mutex);
+    auto it = m_ssSelected.find(leaf);
+    return it != m_ssSelected.end() && it->second == flow;
+}
+
+void
 ActiveMeasurement::SsEvent(uint32_t leaf, const char* what, const MeasFlowKey& k, uint32_t dstLeaf)
 {
     std::lock_guard<std::mutex> g(m_mutex);
@@ -1027,7 +1047,7 @@ ActiveMeasurement::SsDiscardFlow(const MeasFlowKey& k, const char* reason)
 {
     std::lock_guard<std::mutex> g(m_mutex);
     auto it = m_ssRec.find(k);
-    if (it != m_ssRec.end() && !it->second.done)
+    if (it != m_ssRec.end() && !it->second.done && !it->second.discarded)
     {
         it->second.discarded = true;
         const uint64_t now = Simulator::Now().GetNanoSeconds();
@@ -1100,26 +1120,24 @@ ActiveMeasurement::SsFinalize(SsRecord& r)
         acc.flows++;
         if (acc.lambda < cfg.ssMinPkts)
             continue;
-        double thr, z;
-        if (cfg.ssEqualSplit)
-        {
-            // Equal-split SRv6 has zero spraying variance; allow <=1 pkt/flow integer
-            // rounding plus ssSensitivity packets for last-packet reordering.
-            thr = acc.lambda - double(acc.flows) - cfg.ssSensitivity;
-            z = double(acc.count) - acc.lambda;
-        }
-        else
-        {
-            const double sd = std::sqrt(acc.lambda);
-            thr = acc.lambda - cfg.ssSensitivity * sd;
-            z = (double(acc.count) - acc.lambda) / sd;
-        }
+        // Paper §3.5, §4.2, §5.3 (Fig. 10, Table 3), §5.4: use the same one-sided
+        // Z-test threshold t = lambda - s * sqrt(lambda) for all spraying policies
+        // (RANDOM, JSQ2, and EQUAL_SPLIT / per-priority RR). Even though RR has
+        // zero spraying variance, the destination leaf stops counting immediately
+        // on the flow's last packet (ft.last), so packets still in flight on slower
+        // or congested spines arrive afterward and are missed (up to ~100 pkts in
+        // §5.4), and packet drops themselves are random. Thus RR uses the same
+        // threshold form with a smaller empirically calibrated s (Table 3: ~12k
+        // pkts/spine at 1% loss vs. ~18k for JSQ2 and ~221k for Random), even if it's
+        // slower at detection.
+        const double sd = std::sqrt(acc.lambda);
+        const double thr = acc.lambda - cfg.ssSensitivity * sd;
+        const double z = (double(acc.count) - acc.lambda) / sd;
         const bool fail = double(acc.count) < thr;
         m_ssTests++;
         fprintf(m_out, "SS_TEST,%lu,%u,%u,%u,%u,%lu,%.1f,%.1f,%.3f,%s,-\n", now, r.a.srcLeaf, up, leaf,
                 acc.flows, acc.count, acc.lambda, thr, z, fail ? "FAIL" : "PASS");
         SsReport rep;
-        rep.t = Simulator::Now();
         rep.srcLeaf = r.a.srcLeaf;
         rep.dstLeaf = leaf;
         rep.links = SsLinksVia(r.a.srcLeaf, up, leaf, r.dstHost);
@@ -1129,11 +1147,6 @@ ActiveMeasurement::SsFinalize(SsRecord& r)
             fprintf(m_rep, "%lu,SPRAYSENSE,PATH_FAILURE,%u,%u,via=%u packets=%lu expected=%.1f\n", now,
                     r.a.srcLeaf, leaf, up, acc.count, acc.lambda);
             SsLocalize(rep);
-        }
-        else
-        {
-            for (const auto& l : rep.links)
-                m_ssLastPass[l] = rep.t;
         }
         acc = SsAcc();
     }
@@ -1153,31 +1166,28 @@ ActiveMeasurement::SsLocalize(const SsReport& rep)
     }
     for (const auto& l : rep.links)
     {
-        auto lp = m_ssLastPass.find(l);
-        std::vector<const SsReport*> fresh;
+        std::vector<const SsReport*> reps;
         std::set<std::pair<uint32_t, uint32_t>> pairs;
         for (const auto& r : m_ssReports[l])
         {
-            if (lp != m_ssLastPass.end() && r.t <= lp->second)
-                continue;
-            fresh.push_back(&r);
+            reps.push_back(&r);
             pairs.insert({r.srcLeaf, r.dstLeaf});
         }
         if (pairs.size() < cfg.ssMinReports)
             continue;
-        std::set<MeasLink> inter = fresh[0]->links;
-        for (size_t k = 1; k < fresh.size(); k++)
+        std::set<MeasLink> inter = reps[0]->links;
+        for (size_t k = 1; k < reps.size(); k++)
         {
             std::set<MeasLink> tmp;
-            std::set_intersection(inter.begin(), inter.end(), fresh[k]->links.begin(),
-                                  fresh[k]->links.end(), std::inserter(tmp, tmp.begin()));
+            std::set_intersection(inter.begin(), inter.end(), reps[k]->links.begin(),
+                                  reps[k]->links.end(), std::inserter(tmp, tmp.begin()));
             inter.swap(tmp);
         }
         if (inter.size() == 1 && *inter.begin() == l)
         {
             if (m_ssLocalized.insert(l).second)
                 fprintf(m_rep, "%lu,SPRAYSENSE,LINK_LOCALIZED,%u,%u,reports=%zu leaf_pairs=%zu\n",
-                        Simulator::Now().GetNanoSeconds(), l.from, l.to, fresh.size(),
+                        Simulator::Now().GetNanoSeconds(), l.from, l.to, reps.size(),
                         pairs.size());
         }
     }

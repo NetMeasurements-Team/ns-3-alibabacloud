@@ -109,8 +109,6 @@ struct MeasConfig
     double ssSensitivity = 4.0;        // SS_SENSITIVITY
     bool ssSensitivityExplicit = false;
     double ssMinPkts = 10000;          // SS_MIN_PKTS_PER_PATH
-    bool ssMinPktsExplicit = false;
-    bool ssEqualSplit = false;         // Set automatically when SR_SPRAY_MODE == EQUAL_SPLIT
     uint32_t ssAnnounceSize = 17;      // SS_ANNOUNCE_SIZE
     uint64_t ssResetUs = 60000000;     // SS_RESET_INTERVAL (1 min default, Paper §3.4/§4.1)
     uint32_t ssMinReports = 2;         // SS_LOCALIZE_MIN_REPORTS
@@ -240,6 +238,8 @@ class ActiveMeasurement
     void SsAnnounceAtDstLeaf(uint32_t dstLeaf, const SsAnnounceTag& a);
     void SsCount(uint32_t dstLeaf, uint32_t upstream, const MeasFlowKey& k, bool last);
     void SsDiscardFlow(const MeasFlowKey& k, const char* reason);
+    void SsSelect(uint32_t leaf, uint64_t flow);
+    bool SsPrioritized(uint32_t leaf, uint64_t flow);
     void SsEvent(uint32_t leaf, const char* what, const MeasFlowKey& k, uint32_t dstLeaf);
 
     void OppReportCacheSize(uint32_t sw, uint32_t entries);
@@ -332,14 +332,13 @@ class ActiveMeasurement
     };
     struct SsReport
     {
-        Time t;
         uint32_t srcLeaf, dstLeaf;
         std::set<MeasLink> links;
     };
     std::unordered_map<MeasFlowKey, SsRecord, MeasFlowKeyHash> m_ssRec;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>, SsAcc> m_ssAcc;
     std::map<MeasLink, std::vector<SsReport>> m_ssReports;
-    std::map<MeasLink, Time> m_ssLastPass;
+    std::map<uint32_t, uint64_t> m_ssSelected;
     std::set<MeasLink> m_ssLocalized;
     uint64_t m_ssAnnounceSent = 0, m_ssTests = 0, m_ssFails = 0, m_ssAnnounces = 0, m_ssMeasured = 0;
 
