@@ -337,6 +337,12 @@ ActiveMeasurement::Setup(const std::string& outFile, const std::string& reportFi
         fprintf(m_out,
                 "type,time_ns,round,src,dst,sport,dport,token,seq,paths,acked_paths,rtt_ns,"
                 "max_qdelay_ns,cong_from,cong_to,faulty_from,faulty_to,faulty_next,loop,status\n");
+        m_switchless = true;
+        for (uint32_t i = 0; i < NodeList::GetNNodes(); i++)
+        {
+            Ptr<SwitchNode> sw = DynamicCast<SwitchNode>(NodeList::GetNode(i));
+            m_switchless = m_switchless && !(sw && !sw->IsOppStateful());
+        }
         std::set<uint32_t> filterSrcs;
         for (const auto& pair : cfg.oppPairs)
         {
@@ -583,15 +589,36 @@ ActiveMeasurement::HostFlowAnnounce(RdmaHw* hw, Ptr<RdmaQueuePair> qp, uint64_t 
 }
 
 uint32_t
-ActiveMeasurement::OppGroup(uint32_t srcTor, uint32_t dstTor)
+ActiveMeasurement::OppGroup(uint32_t srcTor, const std::vector<std::vector<uint16_t>>& paths)
 {
-    auto key = std::make_pair(srcTor, dstTor);
+    // Task groups of Paper App. D: Leaf-spine per (source, destination) ToR, Fat-tree per
+    // (source ToR, destination PoD), switchless per source ToR.
+    const std::vector<uint16_t>& p = paths[0];
+    const uint32_t dstTor = p[p.size() - 2];
+    std::pair<uint32_t, uint32_t> key(srcTor, dstTor);
+    uint32_t m = cfg.oppMInter;
+    if (m_switchless)
+    {
+        key.second = MeasLink::NONE;
+        m = cfg.oppMSwitchless;
+    }
+    else if (srcTor == dstTor)
+    {
+        m = cfg.oppMIntra;
+    }
+    else if (DynamicCast<SwitchNode>(NodeList::GetNode(p[p.size() - 3]))->IsOppStateful())
+    {
+        // The switch before the destination ToR is an Agg: its PoD is named by its lowest Agg.
+        for (const auto& q : paths)
+            key.second = (&q == &p) ? q[q.size() - 3] : std::min<uint32_t>(key.second, q[q.size() - 3]);
+        if (p.size() > 4)
+            m = cfg.oppMInterPod;
+    }
     auto it = m_groupId.find(key);
     if (it != m_groupId.end())
         return it->second;
     uint32_t g = m_groupTokens.size();
     m_groupId[key] = g;
-    uint32_t m = (srcTor == dstTor) ? cfg.oppMIntra : cfg.oppMInter;
     std::vector<uint32_t> toks;
     for (uint32_t k = 0; k < std::max<uint32_t>(m, 1); k++)
     {
@@ -654,7 +681,7 @@ ActiveMeasurement::OppStartRound(uint32_t tor)
             if (paths.empty())
                 continue;
             t.dstTor = paths[0][paths[0].size() - 2];
-            t.group = OppGroup(tor, t.dstTor);
+            t.group = OppGroup(tor, paths);
             t.key.sip = qp->sip.Get();
             t.key.dip = qp->dip.Get();
             t.key.sport = qp->sport;
@@ -1084,7 +1111,7 @@ ActiveMeasurement::SsLinksVia(uint32_t srcLeaf, uint32_t up, uint32_t dstLeaf, u
             if (p[i] == up && p[i + 1] == dstLeaf)
             {
                 for (size_t j = 0; j <= i; j++)
-                    out.insert(MeasLink(p[j], p[j + 1]));
+                    out.insert(MeasLink(std::min(p[j], p[j + 1]), std::max(p[j], p[j + 1])));
                 break;
             }
         }

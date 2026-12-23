@@ -98,6 +98,8 @@ struct MeasConfig
     uint32_t oppProbeSize = 100;       // OPP_PROBE_SIZE
     uint32_t oppMIntra = 10;           // OPP_M_INTRA
     uint32_t oppMInter = 10;           // OPP_M_INTER
+    uint32_t oppMInterPod = 1;         // OPP_M_INTER_POD
+    uint32_t oppMSwitchless = 1;       // OPP_M_SWITCHLESS
     uint64_t oppTExpireNs = 10000000;  // OPP_T_EXPIRE
     uint64_t oppTQDelayNs = 100000;    // OPP_T_QDELAY
     uint64_t oppIdleStopUs = 1000000;  // OPP_IDLE_STOP
@@ -309,7 +311,8 @@ class ActiveMeasurement
     void OppTaskDone(uint32_t token, uint32_t seq, const OppTag* ack);
     void OppReplyAck(uint32_t host, Ptr<Packet> ack, uint32_t peer);
     void OppScheduleNext(uint32_t tor);
-    uint32_t OppGroup(uint32_t srcTor, uint32_t dstTor);
+    uint32_t OppGroup(uint32_t srcTor, const std::vector<std::vector<uint16_t>>& paths);
+    bool m_switchless = false;
 
     struct SsRecord
     {
