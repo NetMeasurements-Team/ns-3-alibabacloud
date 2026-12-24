@@ -67,8 +67,9 @@ protected:
 		MeasLink cong, faulty;
 		uint32_t faultyNext = MeasLink::NONE;
 		bool loop = false, sent = false;
-		std::map<uint32_t, uint32_t> beyond;
-		std::map<uint32_t, uint32_t> pend;
+		// probes not ACKed yet, per (egress port, switch after a stateless next hop or NONE):
+		// a dual-homed destination has several leaves behind the same uplink
+		std::map<std::pair<uint32_t, uint32_t>, uint32_t> pend;
 	};
 	struct OppEntry {
 		uint32_t seq = 0;
@@ -98,6 +99,7 @@ public:
 	void OppClearLoopAcl(uint32_t tokenId);
 	bool OppHasLoopAcl(uint32_t tokenId) const;
 protected:
+	bool IsStatelessPeer(uint32_t dev);
 	bool OppOnProbe(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int outDev);
 	void OppOnAck(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev);
 	void OppEmitAck(uint32_t token, const std::vector<uint16_t> &key, OppAgg &a, OppEntry &e);

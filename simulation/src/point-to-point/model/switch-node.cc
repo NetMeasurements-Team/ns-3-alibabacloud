@@ -370,6 +370,10 @@ void SwitchNode::ForwardGenerated(Ptr<Packet> p){
 	m_devices[idx]->SwitchSend(0, p, ch);
 }
 
+bool SwitchNode::IsStatelessPeer(uint32_t dev){
+	Ptr<SwitchNode> peer = DynamicCast<SwitchNode>(NodeList::GetNode(PortPeer(dev)));
+	return peer && !peer->IsOppStateful();
+}
 bool SwitchNode::OppOnProbe(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int outDev){
 	OppTag tag;
 	if (!p->PeekPacketTag(tag) || !ch.srh.present || ch.srh.ptr < 1)
@@ -407,9 +411,10 @@ bool SwitchNode::OppOnProbe(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev, int
 	}
 	OppAgg &a = e.aggs[key];
 	a.expect++;
-	a.pend[outDev]++;
-	if (uint32_t(ch.srh.ptr) + 1 < ch.srh.numSegments)
-		a.beyond[outDev] = ch.srh.segs[ch.srh.ptr + 1];
+	uint32_t beyond = MeasLink::NONE;
+	if (uint32_t(ch.srh.ptr) + 1 < ch.srh.numSegments && IsStatelessPeer(outDev))
+		beyond = ch.srh.segs[ch.srh.ptr + 1];
+	a.pend[{uint32_t(outDev), beyond}]++;
 	if (tag.prevQDelay >= a.maxQ){
 		a.maxQ = tag.prevQDelay;
 		a.cong = tag.prevLink;
@@ -432,7 +437,9 @@ void SwitchNode::OppOnAck(Ptr<Packet> p, CustomHeader &ch, uint32_t inDev){
 	if (ait == e.aggs.end() || ait->second.sent)
 		return;
 	OppAgg &a = ait->second;
-	uint32_t &pend = a.pend[inDev];
+	// this switch is segs[ptr - 1], the ACK came from segs[ptr - 2] (then segs[ptr - 3])
+	const uint32_t beyond = (ch.srh.ptr >= 3 && IsStatelessPeer(inDev)) ? ch.srh.segs[ch.srh.ptr - 3] : MeasLink::NONE;
+	uint32_t &pend = a.pend[{inDev, beyond}];
 	pend -= std::min(pend, tag.covered);
 	a.covered += tag.covered;
 	a.acked += tag.acked;
@@ -487,17 +494,14 @@ void SwitchNode::OppExpire(uint32_t token, uint32_t seq){
 		OppAgg &a = kv.second;
 		if (a.sent)
 			continue;
-		std::vector<uint32_t> missing;
+		std::vector<std::pair<uint32_t, uint32_t>> missing;
 		for (auto &pp : a.pend)
 			if (pp.second > 0)
 				missing.push_back(pp.first);
 		if (!missing.empty()){
-			uint32_t port = missing[m_rand->GetInteger(0, missing.size() - 1)];
-			a.faulty = MeasLink(GetId(), PortPeer(port));
-			a.faultyNext = MeasLink::NONE;
-			Ptr<SwitchNode> peer = DynamicCast<SwitchNode>(NodeList::GetNode(PortPeer(port)));
-			if (peer && !peer->IsOppStateful() && a.beyond.count(port))
-				a.faultyNext = a.beyond[port];
+			const auto &m = missing[m_rand->GetInteger(0, missing.size() - 1)];
+			a.faulty = MeasLink(GetId(), PortPeer(m.first));
+			a.faultyNext = m.second;
 		}
 		a.covered = a.expect;
 		OppEmitAck(token, kv.first, a, e);

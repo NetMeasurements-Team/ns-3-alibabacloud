@@ -28,7 +28,7 @@ class CustomHeader;
 
 struct MeasLink
 {
-    static const uint32_t NONE = 0xFFFFFFFFu;
+    static constexpr uint32_t NONE = 0xFFFFFFFFu;
     uint32_t from = NONE;
     uint32_t to = NONE;
 
